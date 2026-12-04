@@ -98,6 +98,11 @@ let livePhase: OrbState = "idle";
 let currentCwd = "";
 let currentThreadId = "";
 let lastRenderSig = "";
+let lastSeq = 0;
+let streamGen = 0;
+
+const LONG_POLL_WAIT_MS = 25_000;
+const RETRY_DELAY_MS = 2_000;
 
 function phaseColor(phase: OrbState): string {
   switch (phase) {
@@ -372,17 +377,54 @@ function renderState(force = false): void {
   renderRecord(latest, false, force);
 }
 
-async function fetchTelemetry(): Promise<void> {
+function applySnapshot(data: TelemetrySnapshot): void {
+  if (typeof data.seq === "number" && data.seq > lastSeq) {
+    lastSeq = data.seq;
+  }
+  snapshot = data;
+  renderState();
+}
+
+async function fetchTelemetry(waitMs = 0): Promise<boolean> {
   try {
-    const res = await app.callServerTool({ name: "codex_get_telemetry", arguments: { limit: 5 } });
+    const args: Record<string, unknown> = { limit: 5 };
+    if (waitMs > 0 && lastSeq > 0) {
+      args.since_seq = lastSeq;
+      args.wait_ms = waitMs;
+    }
+    const res = await app.callServerTool({ name: "codex_get_telemetry", arguments: args });
     const data = extractStructuredPayload<TelemetrySnapshot>(res);
     if (data) {
-      snapshot = data;
-      renderState();
+      const hasSeq = typeof data.seq === "number";
+      applySnapshot(data);
+      return hasSeq;
     }
   } catch {
-    // Ignore transient polling failures.
+    // Ignore transient transport failures; loop will retry with backoff.
   }
+  return false;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function stopTelemetryStream(): void {
+  streamGen += 1;
+}
+
+function startTelemetryStream(): void {
+  const gen = ++streamGen;
+  void (async () => {
+    await fetchTelemetry(0);
+    while (gen === streamGen && !document.hidden) {
+      const supported = await fetchTelemetry(LONG_POLL_WAIT_MS);
+      if (gen !== streamGen || document.hidden) break;
+      if (!supported) {
+        await sleep(RETRY_DELAY_MS);
+      }
+    }
+  })();
 }
 
 root.addEventListener("click", async (event) => {
@@ -420,19 +462,18 @@ window.setInterval(() => {
   titleEl.textContent = phaseTitle(livePhase, elapsed);
 }, 250);
 
-window.setInterval(() => {
-  if (!document.hidden) void fetchTelemetry();
-}, 2500);
-
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) void fetchTelemetry();
+  if (document.hidden) {
+    stopTelemetryStream();
+  } else {
+    startTelemetryStream();
+  }
 });
 
 app.ontoolresult = (result) => {
   const data = extractStructuredPayload<TelemetrySnapshot>(result);
   if (data) {
-    snapshot = data;
-    renderState();
+    applySnapshot(data);
   }
 };
 
@@ -445,4 +486,4 @@ mountShell();
 await app.connect();
 applyThemeFromContext(app.getHostContext());
 orb?.redraw();
-void fetchTelemetry();
+startTelemetryStream();

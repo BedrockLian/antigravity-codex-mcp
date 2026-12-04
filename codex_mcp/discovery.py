@@ -29,6 +29,17 @@ def _parse_version_tuple(text: str) -> tuple[int, ...]:
 
 
 def _query_appx_install_location() -> str | None:
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "timeout": 5,
+        "check": False,
+    }
+    if sys.platform == "win32":
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if no_window:
+            kwargs["creationflags"] = no_window
     try:
         proc = subprocess.run(
             [
@@ -38,10 +49,7 @@ def _query_appx_install_location() -> str | None:
                 "-Command",
                 "(Get-AppxPackage OpenAI.Codex).InstallLocation",
             ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
+            **kwargs,
         )
     except (OSError, subprocess.SubprocessError):
         return None

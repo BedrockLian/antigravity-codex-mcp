@@ -16,7 +16,7 @@ from codex_mcp.telemetry import TelemetryStore
 
 class TaskSafetyTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         self.client = CodexAppServerClient()
         self.client._jobs_path = Path(self.tmp) / 'jobs.json'
         self.client._jobs.clear()

@@ -2,6 +2,19 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+## [Unreleased] - 2026-12-05
+
+### Added
+- **Native Antigravity Background Mode (`CODEX_MCP_NATIVE_BACKGROUND=1`)**: Skips the 120s/150s soft-timeout handoff when `sync_wait_sec` is omitted so Antigravity can run `codex_run_task` natively via `background: "always"` + `timeoutSeconds: 3600` with zero-polling reactive wakeup, while remaining 100% backward-compatible with default soft-handoff hosts.
+- **Cooperative MCP `notifications/cancelled`**: Added `CancellationToken` tracking in `run_server.py` and `codex_mcp/client.py` so cancelling an Antigravity background task (`manage_task(kill)`) immediately cancels the underlying Codex turn (`turn/interrupt`) and suppresses the cancelled reply per MCP spec.
+- **Event-Driven UI Long-Polling (`since_seq` + `wait_ms`)**: Added monotonic `seq` + `threading.Condition` to `TelemetryStore`, a dedicated `mcp-telemetry` thread pool with graceful EOF shutdown, and upgraded Sidebar/Dashboard UIs from `setInterval(2500/3000)` to `since_seq + wait_ms=25000` long-polling (preserving upstream SWR quota cache & 3-stage refresh feedback).
+
+### Fixed
+- **Windows Subprocess Pipe Isolation**: Added `stdin=subprocess.DEVNULL` and `CREATE_NO_WINDOW` to `codex_mcp/discovery.py` and `CREATE_NO_WINDOW` + `GIT_TERMINAL_PROMPT=0` to `codex_mcp/git_audit.py`.
+
+### Changed
+- **Single-Source Orchestration Protocol**: Removed the redundant always-on `examples/rules/codex-orchestrator.md` rule and updated `examples/skills/codex-orchestration/SKILL.md`.
+
 ## [2.2.0] - 2026-12-02
 
 ### Added

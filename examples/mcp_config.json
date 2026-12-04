@@ -6,6 +6,10 @@
         "C:/path/to/antigravity-codex-mcp/run_server.py"
       ],
       "enabled": true,
+      "timeoutSeconds": 3600,
+      "env": {
+        "CODEX_MCP_NATIVE_BACKGROUND": "1"
+      },
       "tools": {
         "codex_list_models": {
           "approval_mode": "approve"
@@ -14,7 +18,8 @@
           "approval_mode": "approve"
         },
         "codex_run_task": {
-          "approval_mode": "approve"
+          "approval_mode": "approve",
+          "background": "always"
         },
         "codex_start_task": {
           "approval_mode": "approve"

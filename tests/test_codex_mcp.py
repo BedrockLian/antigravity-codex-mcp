@@ -7,6 +7,7 @@ import json
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta
 from io import StringIO
+import ntpath
 import os
 from pathlib import Path
 import subprocess
@@ -47,26 +48,29 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
     def test_find_codex_exe_prefers_config_windowsapps_over_glob(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__abc"
-            expected_exe = str(Path(os.path.normpath(fake_root.replace(chr(92), chr(92) * 2))) / "app" / "resources" / "codex.exe")
+            expected_exe = ntpath.join(fake_root, "app", "resources", "codex.exe")
+            glob_exe = expected_exe.replace("26.1120.6357.0", "26.1121.6357.0")
 
             cfg_file = Path(tmp) / "config.toml"
-            cfg_file.write_text(
-                f'notify = ["{fake_root.replace(chr(92), chr(92) * 2)}\\\\app\\\\tool.exe"]',
-                encoding="utf-8",
-            )
+            notify_exe = ntpath.join(fake_root, "app", "tool.exe")
+            cfg_file.write_text(f"notify = [{json.dumps(notify_exe)}]", encoding="utf-8")
 
             with (
                 mock.patch.dict(os.environ, {"CODEX_BIN": ""}),
                 mock.patch("codex_mcp.discovery.sys.platform", "win32"),
+                mock.patch("codex_mcp.discovery.glob.glob", return_value=[glob_exe]),
                 mock.patch("codex_mcp.discovery.shutil.which", return_value=None),
-                mock.patch("codex_mcp.discovery.os.path.isfile", side_effect=lambda p: os.path.normpath(p) == expected_exe),
+                mock.patch(
+                    "codex_mcp.discovery.os.path.isfile",
+                    side_effect=lambda p: Path(p) == cfg_file or ntpath.normpath(p) in {expected_exe, glob_exe},
+                ),
             ):
                 resolved = codex_client.find_codex_exe(
                     None,
                     config_path=cfg_file,
                     appx_location_fn=lambda: None,
                 )
-            self.assertEqual(resolved, expected_exe)
+            self.assertEqual(ntpath.normpath(resolved), expected_exe)
 
     def test_find_codex_exe_uses_platform_fallbacks(self) -> None:
         cases = (

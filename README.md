@@ -40,6 +40,38 @@
 
 ---
 
+## 本分支核心升级：全链路事件驱动改造 & 关键修复（基于最新上游 `main`）
+
+上游最新 `main` 已支持 120s/150s 软超时交接、任务执行边界加固、配额 SWR 缓存与三段式刷新动效。但若宿主每次仍受限于 180s MCP 超时，长任务在 120s 后依然会退回到 `codex_task_status` 循环轮询，且右侧面板/全局大盘每 2.5s–3s 都在空转刷新 `codex_get_telemetry`。本分支在完整保留上游全部新特性的前提下，从协议层、服务端、UI 与编排规范四层补齐**真正零轮询的事件驱动闭环**：
+
+### 修了什么？
+
+1. **AGY 原生后台事件唤醒（`CODEX_MCP_NATIVE_BACKGROUND=1`，零 Agent 轮询）**
+   - 在 [examples/mcp_config.json](./examples/mcp_config.json) 中配置 `"timeoutSeconds": 3600`、`"env": {"CODEX_MCP_NATIVE_BACKGROUND": "1"}` 及 `"tools": {"codex_run_task": {"background": "always"}}`。
+   - 开启后，`codex_run_task` 不再在 120s 强行软交接返回 `running`，而是直接由 AGY 接管为原生后台任务并流式输出 `notifications/progress` 到任务日志，任务完成瞬间由 AGY 自动事件唤醒——**零轮询、零额外 LLM Turn**；同时未配置该环境变量的老宿主仍 100% 兼容上游默认的 120s 软交接机制。
+2. **标准 MCP 协作式取消联动（`notifications/cancelled`）**
+   - `run_server.py` 与 `codex_mcp/client.py` 新增协作式 `CancellationToken` 并监听 MCP `notifications/cancelled`。
+   - 当用户在 AGY 中止后台任务（`manage_task(kill)`）或关闭面板时，服务端毫秒级唤醒阻塞等待、自动向 `codex app-server` 发 `turn/interrupt`，并按 MCP 规范静默结束不回脏包。
+3. **Sidebar / Dashboard UI 事件长轮询（取代 2.5s / 3s 定时空转）**
+   - `TelemetryStore` 新增单调序列号 `seq` 与 `threading.Condition`；`codex_get_telemetry` 新增 `since_seq` / `wait_ms`，并分配独立 `mcp-telemetry` 线程池（不挤占任务等待槽位，EOF 时立即优雅唤醒退出）。
+   - `ui/src/sidebar.ts` 与 `ui/src/dashboard.ts` 在完整保留上游 SWR 配额缓存与三段式刷新动效的基础上，移除 `setInterval(2500/3000)`，改为 `since_seq + wait_ms=25000` 事件长轮询：状态变动毫秒级直达，空闲请求量压降约 **10 倍**。
+4. **Windows 子进程管道全面隔离（`discovery.py` + `git_audit.py`）**
+   - 在上游 `git_audit.py` 的 `stdin=subprocess.DEVNULL` 基础上，同步为 `codex_mcp/discovery.py` 的 PowerShell 查询补齐 `stdin=subprocess.DEVNULL`，并在 Windows 下统一加 `CREATE_NO_WINDOW` 与 `GIT_TERMINAL_PROMPT=0`，彻底杜绝静默 `stdin` 下的命名管道内核死锁与弹窗闪烁。
+5. **收敛单源编排协议（移除冗余 `examples/rules/codex-orchestrator.md`）**
+   - 删除原 `examples/rules/codex-orchestrator.md`（避免常驻 `always_on` 规则与全局 `GEMINI.md` / `SKILL.md` 多头冲突并消耗每轮固定 Token），统一以更新后的 [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) 作为唯一 Codex 执行协议。
+
+### 对比上游的核心优势
+
+| 维度 | 上游默认（120s 软交接 + 轮询） | 本分支（原生事件驱动 + 兼容降级） |
+| :--- | :--- | :--- |
+| **Agent 等待长任务** | 超过 120s 软交接返回 `job_id`，需反复调 `codex_task_status`（烧上下文与安全审查） | `CODEX_MCP_NATIVE_BACKGROUND=1` + `background: "always"`：**0 轮询、0 中间 Turn、完成即唤醒** |
+| **任务中断响应** | 未处理 `notifications/cancelled`，需额外调 `codex_cancel_task` | AGY `manage_task(kill)` → `notifications/cancelled` → **毫秒级 `turn/interrupt`** |
+| **UI 面板刷新** | 每 2.5s / 3s 定时空转，平均延迟 ~1.5s | `since_seq + wait_ms` 事件长轮询：**变化毫秒级直达，空闲请求量降 ~10 倍** |
+| **Windows 静默管道安全** | 仅 `git_audit.py` 传 `stdin=DEVNULL`，`discovery.py` 仍继承管道 | `git_audit.py` + `discovery.py` 全面 `stdin=DEVNULL` + `CREATE_NO_WINDOW` |
+| **规则与 Token 开销** | 额外常驻 `codex-orchestrator.md` 易与全局规则打架 | 移除冗余 Rule，按需加载单源 `codex-orchestration/SKILL.md` |
+
+---
+
 ## 界面预览（v2.2 Frosted Graphite · 7 态物理变形粒子球 + 线性图标微动效 + 官方 5h/周额度）
 
 右侧辅助面板与左侧全局视图**职责彻底分离**，聊天对话内零卡片干扰、同时精简模型返回载荷节省 Token；两套视图均自动跟随宿主深/浅主题（零首帧白闪），支持一键 **`EN / 中文`** 切换。
@@ -73,7 +105,7 @@
 - **线性图标体系与克制微动效**：统一 `1.5px` 线性 SVG 图标、刷新 360° 旋动、复制弹性变绿 `✓`、玻璃流光进度条、卡片微浮与 DOM 签名脏检查（零闪烁）。
 - **Codex 官方 5 小时额度 & 周额度**：通过 OpenAI 官方原生 `account/rateLimits/read` RPC 直接读取（60 秒缓存，零逆向），配 28px SVG 环形微仪表、重置倒计时与免费重置券统计。
 - **KPI 指标与近 7 天趋势**：近 7 天柱状图配 3 条参考虚线、纵向微渐变、自定义毛玻璃悬浮 Tooltip 与 **`调用数 / Token 量`** 切换，并与右侧卡片等高对齐。
-- **官方协议与环境健康卡**：实时展示 `codex app-server --stdio` 协议状态、官方认证模式、无外部代理状态与本机 JSONL 存储说明；在「系统与线程」中可管理本机模型矩阵与活跃线程（全通过 `app`-only 工具轮询，**不消耗主模型 Token**）。
+- **官方协议与环境健康卡**：实时展示 `codex app-server --stdio` 协议状态、官方认证模式、无外部代理状态与本机 JSONL 存储说明；在「系统与线程」中可管理本机模型矩阵与活跃线程（全通过 `app`-only 工具事件长轮询拉取，**不消耗主模型 Token**）。
 
 ---
 
@@ -82,21 +114,21 @@
 ```mermaid
 flowchart LR
     subgraph AGY["Google Antigravity (Orchestrator)"]
-        P["Planner (强推理规划)<br/>读取 codex-orchestrator Rule"]
-        E["Executor (轻量执行/验收)<br/>遵循 codex-orchestration Skill"]
-        UI["右侧辅助面板<br/>Codex Monitor (3D 粒子球 · 中英切换)"]
+        P["主控 Agent (规划 / 验收)<br/>遵循 GEMINI.md + codex-orchestration Skill"]
+        BG["原生后台任务调度<br/>background: always · Reactive Wakeup"]
+        UI["右侧辅助面板<br/>Codex Monitor (事件长轮询 · 7 态粒子球)"]
     end
 
     subgraph MCP["antigravity-codex-mcp (零依赖 Python)"]
-        SRV["run_server.py<br/>MCP Tools + ui://dashboard.html"]
-        PKG["codex_mcp/ 模块包<br/>client · discovery · git_audit · telemetry"]
+        SRV["run_server.py<br/>notifications/progress · notifications/cancelled"]
+        PKG["codex_mcp/ 模块包<br/>client · discovery · git_audit · telemetry(seq)"]
     end
 
     CODEX["本机 OpenAI 官方 Codex<br/>codex app-server --stdio<br/>(官方进程直连，零代理)"]
 
-    P -->|"拆解并委派复杂编码 / 评审"| E
-    E <-->|"MCP stdio (精简 JSON 省 Token)"| SRV
-    SRV <--> UI
+    P -->|"委派 codex_run_task (零轮询)"| BG
+    BG <-->|"MCP stdio (进度流 + 完成唤醒 + 取消联动)"| SRV
+    SRV <-->|"since_seq + wait_ms 长轮询"| UI
     SRV <--> PKG
     PKG <-->|"官方本地 JSON-RPC"| CODEX
 ```
@@ -126,10 +158,14 @@ git clone https://github.com/poliucode/antigravity-codex-mcp.git
         "C:/path/to/antigravity-codex-mcp/run_server.py"
       ],
       "enabled": true,
+      "timeoutSeconds": 3600,
+      "env": {
+        "CODEX_MCP_NATIVE_BACKGROUND": "1"
+      },
       "tools": {
         "codex_list_models": { "approval_mode": "approve" },
         "codex_ask": { "approval_mode": "approve" },
-        "codex_run_task": { "approval_mode": "approve" },
+        "codex_run_task": { "approval_mode": "approve", "background": "always" },
         "codex_start_task": { "approval_mode": "approve" },
         "codex_task_status": { "approval_mode": "approve" },
         "codex_cancel_task": { "approval_mode": "approve" },
@@ -154,10 +190,11 @@ git clone https://github.com/poliucode/antigravity-codex-mcp.git
 python run_server.py --doctor
 ```
 
-### 3. 开启 Orchestrator 自主分派（推荐）
-将仓库自带的规则与 Skill 模板复制到你的 Antigravity 全局配置目录：
-- Rule：[examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
+### 3. 开启事件驱动编排协议（推荐）
+将仓库自带的单源 Skill 模板复制到你的 Antigravity 全局配置目录：
 - Skill：[examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
+
+> 注：本分支已移除原先多余的 `examples/rules/codex-orchestrator.md`（若你本机 `~/.gemini/config/rules/codex-orchestrator.md` 仍存在旧文件，建议一并删除），避免常驻 `always_on` 规则与全局 `GEMINI.md` 及 `codex-orchestration/SKILL.md` 冲突并浪费每轮 Token。
 
 刷新或重启 Antigravity MCP Servers 后即可生效。
 
@@ -169,14 +206,14 @@ python run_server.py --doctor
 | :--- | :--- | :--- | :--- |
 | `codex_list_models` | 只读查询 | Model | 列出本机官方 Codex 可用模型、推理等级与默认配置 |
 | `codex_ask` | 只读问答 | Model | 只读技术咨询、架构二审、根因分析与代码评审（聊天内零卡片干扰） |
-| `codex_run_task` | 同步任务 | Model | 在指定 `cwd` 串行执行编码任务，返回精简 JSON、`changed_files` 与 `diff_stat` |
-| `codex_start_task` | 异步任务 | Model | 后台启动长耗时任务并立即返回 `job_id` |
-| `codex_task_status` | 状态查询 | Model | 查询异步任务实时进度、模型、耗时与最终结果 |
+| `codex_run_task` | 原生后台任务 | Model | **主力委派入口**：配合 `background: "always"` + `CODEX_MCP_NATIVE_BACKGROUND=1` 走 AGY 事件驱动唤醒，实时推送 `notifications/progress`，支持 `manage_task(kill)` 联动中断，返回 `changed_files` 与 `diff_stat` |
+| `codex_start_task` | 兼容异步任务 | Model | 传统 `job_id` 异步启动入口（仅在不支持原生 MCP 后台任务的旧宿主中降级使用） |
+| `codex_task_status` | 兼容状态查询 | Model | 仅配合 `codex_start_task` 或软超时交接使用的降级状态查询（支持 `wait_sec`） |
 | `codex_cancel_task` | 任务控制 | Model + App | 中断运行中的异步任务 |
 | `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`、关闭或重置 `app-server` 进程 |
 | `codex_open_monitor` | Dashboard | Model + 左侧全局 | 打开完整全局 **Codex Monitor**（5h/周官方额度、KPI、7 天趋势、历史、线程管控） |
-| `codex_open_status` | Sidebar | Model + 右侧面板 | 在右侧辅助面板打开极简 **Codex Status**（仅展示当前任务执行进度与 4 态变形粒子球） |
-| `codex_get_telemetry` | 数据拉取 | App-only | 供面板轮询实时在途调用、7 天趋势、统计与历史（零主模型 Token） |
+| `codex_open_status` | Sidebar | Model + 右侧面板 | 在右侧辅助面板打开极简 **Codex Status**（仅展示当前任务执行进度与 7 态变形粒子球） |
+| `codex_get_telemetry` | 事件长轮询 | App-only | 供面板通过 `since_seq` + `wait_ms` 事件驱动拉取实时调用、趋势、统计与历史（零主模型 Token） |
 | `codex_clear_telemetry` | 数据清理 | App-only | 清空本地持久化遥测记录 |
 | `codex_app_health` | 健康诊断 | App-only | 供面板展示官方协议直连状态、认证模式、二进制路径与 UI 产物健康度 |
 | `codex_app_quota` | 官方额度 | App-only | 通过官方 `account/rateLimits/read` 读取 5 小时额度与周额度（60s 缓存，零主模型 Token） |
@@ -195,7 +232,8 @@ python run_server.py --doctor
 | `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时使用官方 `OPENAI_API_KEY` / `CODEX_API_KEY` 按量计费 |
 | `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义本机遥测历史文件路径 |
 | `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 全局覆盖默认空闲无响应超时（秒）；Codex 持续输出推理或工具事件时会自动续期，不误杀长思考任务 |
-| `CODEX_MCP_SYNC_WAIT_SEC` | `120` | 未传 `sync_wait_sec` 时的同步等待秒数，范围 0–150 |
+| `CODEX_MCP_SYNC_WAIT_SEC` | `120` | 未开启原生后台且未传 `sync_wait_sec` 时的软交接等待秒数，范围 0–150 |
+| `CODEX_MCP_NATIVE_BACKGROUND` | 未开启 | 设为 `1` / `true` 时关闭 120s/150s 软超时交接，配合 AGY `timeoutSeconds: 3600` 与 `background: "always"` 实现真正零轮询事件唤醒 |
 
 ---
 

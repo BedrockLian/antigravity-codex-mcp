@@ -9,8 +9,55 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
+
+
+class CancellationToken:
+    """Thread-safe, event-driven cooperative cancellation token."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def on_cancel(self, cb: Callable[[], None]) -> Callable[[], None]:
+        with self._lock:
+            already = self._cancelled
+            if not already:
+                self._callbacks.append(cb)
+        if already:
+            try:
+                cb()
+            except Exception:
+                pass
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                try:
+                    self._callbacks.remove(cb)
+                except ValueError:
+                    pass
+
+        return _unsubscribe
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
 
 
 def _normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, int] | None:
@@ -44,9 +91,51 @@ class TelemetryStore:
         self.enabled = os.environ.get("CODEX_TELEMETRY", "1").lower() not in {"0", "false", "no"}
         self.include_content = os.environ.get("CODEX_TELEMETRY_CONTENT", "1").lower() not in {"0", "false", "no"}
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._seq = 1
         self._active: dict[str, dict[str, Any]] = {}
         self._cached_sig: tuple[int, int] | None = None
         self._cached_records: list[dict[str, Any]] = []
+
+    @property
+    def seq(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def _bump_locked(self) -> None:
+        self._seq += 1
+        self._cond.notify_all()
+
+    def wake_waiters(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def wait_for_change(
+        self,
+        since_seq: int,
+        timeout_sec: float = 25.0,
+        cancel_token: CancellationToken | None = None,
+    ) -> int:
+        clamped = max(0.0, min(float(timeout_sec), 60.0))
+        unsubscribe = cancel_token.on_cancel(self.wake_waiters) if cancel_token is not None else None
+        try:
+            with self._cond:
+                if self._seq > since_seq or clamped <= 0.0:
+                    return self._seq
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    return self._seq
+                deadline = time.monotonic() + clamped
+                while self._seq <= since_seq:
+                    if cancel_token is not None and cancel_token.is_cancelled:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    self._cond.wait(timeout=remaining)
+                return self._seq
+        finally:
+            if unsubscribe is not None:
+                unsubscribe()
 
     def start_call(
         self,
@@ -80,6 +169,7 @@ class TelemetryStore:
         }
         with self._lock:
             self._active[call_id] = entry
+            self._bump_locked()
         return call_id
 
     def update_call(self, call_id: str, **fields: Any) -> None:
@@ -89,9 +179,13 @@ class TelemetryStore:
                 return
             if not self.include_content:
                 fields.pop("progress_note", None)
+            changed = False
             for k, v in fields.items():
-                if v is not None:
+                if v is not None and entry.get(k) != v:
                     entry[k] = v
+                    changed = True
+            if changed:
+                self._bump_locked()
 
     def record_step(self, call_id: str, kind: str, label: str) -> None:
         if not self.include_content:
@@ -106,6 +200,7 @@ class TelemetryStore:
             )
             del steps[:-12]
             entry["progress_note"] = label
+            self._bump_locked()
 
     def finish_call(
         self,
@@ -149,6 +244,7 @@ class TelemetryStore:
                 "error": error,
             }
             self._append_record_locked(record)
+            self._bump_locked()
         return record
 
     def _invalidate_cache_locked(self) -> None:
@@ -209,6 +305,7 @@ class TelemetryStore:
             day_str = day.isoformat()
             daily[day_str] = {"date": day_str, "label": day.strftime("%m-%d"), "calls": 0, "tokens": 0, "failed": 0}
         with self._lock:
+            current_seq = self._seq
             now_mono = time.monotonic()
             active_calls: list[dict[str, Any]] = []
             for entry in self._active.values():
@@ -292,6 +389,7 @@ class TelemetryStore:
         history = list(reversed(records[-max(1, min(int(limit), 200)) :]))
 
         return {
+            "seq": current_seq,
             "active_calls": active_calls,
             "stats": {
                 "today_calls": daily[today_str]["calls"],
@@ -321,4 +419,5 @@ class TelemetryStore:
                 except OSError:
                     pass
             self._invalidate_cache_locked()
+            self._bump_locked()
         return {"cleared": True}

@@ -3,29 +3,37 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 from typing import Any
 
 
 _MAX_HASH_BYTES = 2 * 1024 * 1024
 _FileFingerprint = tuple[int, int, str | None]
 _GitStatusMap = dict[str, tuple[str, _FileFingerprint | None]]
+_WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 
 def _run_git(cwd: str, args: list[str], timeout_sec: float = 10.0) -> subprocess.CompletedProcess[str] | None:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_sec,
+        "check": False,
+        "env": env,
+    }
+    if _WIN_NO_WINDOW:
+        kwargs["creationflags"] = _WIN_NO_WINDOW
     try:
-        return subprocess.run(
-            ["git", "-C", cwd, *args],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            check=False,
-        )
+        return subprocess.run(["git", "-C", cwd, *args], **kwargs)
     except (OSError, subprocess.SubprocessError):
         return None
 

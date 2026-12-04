@@ -24,7 +24,7 @@ import uuid
 from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map, _git_root
-from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
+from codex_mcp.telemetry import CancellationToken, TelemetryStore, _normalize_token_usage
 
 
 _ITEM_LABELS = {
@@ -42,6 +42,10 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SYNC_WAIT_SEC = 120.0
 MAX_SAFE_WAIT_SEC = 150.0
 MAX_FINISHED_JOBS = 200
+
+
+def _is_native_background_enabled() -> bool:
+    return os.environ.get("CODEX_MCP_NATIVE_BACKGROUND", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _validate_wait(value: float, name: str) -> float:
@@ -810,16 +814,21 @@ class CodexAppServerClient:
         sync_wait_sec: float | None = None,
         progress_hook: Callable[[str], None] | None = None,
         deadline: float | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> dict[str, Any]:
-        wait_sec = _resolve_sync_wait(sync_wait_sec)
-        if deadline is None:
+        native_bg = sync_wait_sec is None and _is_native_background_enabled()
+        wait_sec: float | None = None if native_bg else _resolve_sync_wait(sync_wait_sec)
+        if deadline is None and wait_sec is not None:
             deadline = time.monotonic() + wait_sec
         job, event, sink = self._launch_job(
             mode="ask", tool="codex_ask", prompt=prompt, cwd=cwd or self._get_ask_cwd(),
             sandbox="read-only", model=model, reasoning_effort=reasoning_effort,
             thread_id=thread_id, timeout_sec=_resolve_timeout(timeout_sec, 600.0), progress_hook=progress_hook,
         )
-        return self._wait_for_job(job, event, sink, wait_sec, deadline, handoff=True)
+        return self._wait_for_job(
+            job, event, sink, wait_sec, deadline,
+            handoff=True, cancel_token=cancel_token, cancel_job_on_cancel=True,
+        )
 
     def run_task(
         self,
@@ -836,9 +845,11 @@ class CodexAppServerClient:
         sync_wait_sec: float | None = None,
         progress_hook: Callable[[str], None] | None = None,
         deadline: float | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> dict[str, Any]:
-        wait_sec = _resolve_sync_wait(sync_wait_sec)
-        if deadline is None:
+        native_bg = sync_wait_sec is None and _is_native_background_enabled()
+        wait_sec: float | None = None if native_bg else _resolve_sync_wait(sync_wait_sec)
+        if deadline is None and wait_sec is not None:
             deadline = time.monotonic() + wait_sec
         job, event, sink = self._launch_job(
             mode="task", tool="codex_run_task", prompt=prompt, cwd=cwd, sandbox=sandbox,
@@ -846,7 +857,10 @@ class CodexAppServerClient:
             timeout_sec=_resolve_timeout(timeout_sec, 900.0), progress_hook=progress_hook,
             progress_cb=progress_cb, milestone_cb=milestone_cb,
         )
-        return self._wait_for_job(job, event, sink, wait_sec, deadline, handoff=True)
+        return self._wait_for_job(
+            job, event, sink, wait_sec, deadline,
+            handoff=True, cancel_token=cancel_token, cancel_job_on_cancel=True,
+        )
 
     def start_task(
         self,
@@ -1062,11 +1076,41 @@ class CodexAppServerClient:
         return snapshot
 
     def _wait_for_job(
-        self, job: dict[str, Any], event: threading.Event, sink: object, wait_sec: float,
-        deadline: float, *, handoff: bool = False,
+        self, job: dict[str, Any], event: threading.Event, sink: object, wait_sec: float | None,
+        deadline: float | None, *, handoff: bool = False,
+        cancel_token: CancellationToken | None = None, cancel_job_on_cancel: bool = False,
     ) -> dict[str, Any]:
+        unsubscribe = None
+        if cancel_token is not None:
+            job_id = job["job_id"]
+            if cancel_job_on_cancel:
+                def _on_cancel() -> None:
+                    try:
+                        self.cancel_task(job_id)
+                    except Exception:
+                        pass
+                unsubscribe = cancel_token.on_cancel(_on_cancel)
         try:
-            event.wait(timeout=max(0.0, min(wait_sec, deadline - time.monotonic())))
+            if cancel_token is None:
+                if wait_sec is None:
+                    event.wait()
+                else:
+                    rem = wait_sec if deadline is None else min(wait_sec, deadline - time.monotonic())
+                    event.wait(timeout=max(0.0, rem))
+            else:
+                end_at = None if wait_sec is None else (
+                    time.monotonic() + wait_sec if deadline is None else min(time.monotonic() + wait_sec, deadline)
+                )
+                while not event.is_set() and not cancel_token.is_cancelled:
+                    if end_at is None:
+                        event.wait(timeout=0.25)
+                    else:
+                        rem = end_at - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        event.wait(timeout=min(0.25, rem))
+            if cancel_token is not None and cancel_token.is_cancelled and handoff:
+                raise RuntimeError("Task was cancelled.")
             with self._state_lock:
                 if not handoff:
                     return self._job_snapshot_locked(job)
@@ -1081,6 +1125,8 @@ class CodexAppServerClient:
                     del snapshot[key]
                 return {**snapshot, "handoff": True, "tool": job["tool"]}
         finally:
+            if unsubscribe is not None:
+                unsubscribe()
             with self._state_lock:
                 job_id = job["job_id"]
                 sinks = self._job_progress_sinks.get(job_id)
@@ -1091,7 +1137,7 @@ class CodexAppServerClient:
 
     def task_status(
         self, job_id: str, *, wait_sec: float = 0.0, progress_hook: Callable[[str], None] | None = None,
-        deadline: float | None = None,
+        deadline: float | None = None, cancel_token: CancellationToken | None = None,
     ) -> dict[str, Any]:
         wait_sec = _validate_wait(wait_sec, "wait_sec")
         if deadline is None:
@@ -1106,7 +1152,7 @@ class CodexAppServerClient:
             event = self._job_events[job_id]
             if progress_hook is not None:
                 self._job_progress_sinks.setdefault(job_id, {})[sink] = progress_hook
-        return self._wait_for_job(job, event, sink, wait_sec, deadline)
+        return self._wait_for_job(job, event, sink, wait_sec, deadline, cancel_token=cancel_token)
 
     def cancel_task(self, job_id: str) -> dict[str, Any]:
         with self._state_lock:
@@ -1153,7 +1199,20 @@ class CodexAppServerClient:
 
         raise ValueError("action must be one of: 'list', 'close', 'reset'.")
 
-    def get_telemetry(self, limit: int = 50) -> dict[str, Any]:
+    def get_telemetry(
+        self,
+        limit: int = 50,
+        *,
+        since_seq: int | None = None,
+        wait_ms: int = 0,
+        cancel_token: CancellationToken | None = None,
+    ) -> dict[str, Any]:
+        if since_seq is not None and wait_ms > 0:
+            self.telemetry.wait_for_change(
+                since_seq,
+                timeout_sec=wait_ms / 1000.0,
+                cancel_token=cancel_token,
+            )
         defaults = read_codex_defaults()
         exe_path: str | None = None
         try:

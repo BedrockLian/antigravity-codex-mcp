@@ -98,6 +98,7 @@ export interface TelemetryRecord {
 }
 
 export interface TelemetrySnapshot {
+  seq?: number;
   active_calls: TelemetryRecord[];
   stats: {
     today_calls: number;

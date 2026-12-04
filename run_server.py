@@ -12,7 +12,14 @@ import time
 from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
-from codex_mcp.client import DEFAULT_SYNC_WAIT_SEC, MAX_SAFE_WAIT_SEC, _resolve_sync_wait, _validate_wait
+from codex_mcp.client import (
+    DEFAULT_SYNC_WAIT_SEC,
+    MAX_SAFE_WAIT_SEC,
+    _is_native_background_enabled,
+    _resolve_sync_wait,
+    _validate_wait,
+)
+from codex_mcp.telemetry import CancellationToken
 
 
 SERVER_INFO = {"name": "codex-mcp", "version": __version__}
@@ -267,11 +274,26 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_get_telemetry",
-        "description": "App-only tool: fetch current Codex active calls, summary stats, and call history.",
+        "description": (
+            "App-only tool: fetch current Codex active calls, summary stats, and call history. "
+            "Supports event-driven long-polling via since_seq + wait_ms."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 60},
+                "since_seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional last-seen telemetry sequence number; blocks until seq advances or wait_ms elapses.",
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 60000,
+                    "default": 0,
+                    "description": "Optional max long-poll wait in milliseconds when since_seq is provided.",
+                },
             },
             "additionalProperties": False,
         },
@@ -337,6 +359,38 @@ for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex
 
 
 _STDOUT_LOCK = threading.Lock()
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_TOKENS: dict[Any, CancellationToken] = {}
+WAIT_POOL_WORKERS = 16
+
+
+def _register_inflight(req_id: Any) -> CancellationToken:
+    token = CancellationToken()
+    with _INFLIGHT_LOCK:
+        _INFLIGHT_TOKENS[req_id] = token
+    return token
+
+
+def _unregister_inflight(req_id: Any, token: CancellationToken) -> None:
+    with _INFLIGHT_LOCK:
+        if _INFLIGHT_TOKENS.get(req_id) is token:
+            _INFLIGHT_TOKENS.pop(req_id, None)
+
+
+def _cancel_inflight(req_id: Any) -> bool:
+    with _INFLIGHT_LOCK:
+        token = _INFLIGHT_TOKENS.get(req_id)
+    if token is None:
+        return False
+    token.cancel()
+    return True
+
+
+def _cancel_all_inflight() -> None:
+    with _INFLIGHT_LOCK:
+        tokens = list(_INFLIGHT_TOKENS.values())
+    for token in tokens:
+        token.cancel()
 
 
 def _write_stdout(message: dict[str, Any]) -> None:
@@ -437,14 +491,26 @@ def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     return float(raw)
 
 
+def _optional_int(args: dict[str, Any], key: str, *, minimum: int, maximum: int, default: int | None = None) -> int | None:
+    raw = args.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < minimum or raw > maximum:
+        raise ValueError(f"Parameter '{key}' must be an integer between {minimum} and {maximum}.")
+    return raw
+
+
 def _call_tool(
     client: CodexAppServerClient, name: str, args: dict[str, Any], *,
     received_at: float | None = None, can_wait: bool = True,
     progress_hook: Callable[[str], None] | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> dict[str, Any]:
-    def wait_budget(requested: float) -> tuple[float, float | None]:
+    def wait_budget(requested: float | None) -> tuple[float | None, float | None]:
         if not can_wait:
             return 0.0, None
+        if requested is None:
+            return None, None
         # MAX_SAFE_WAIT_SEC leaves 30 seconds for handling and returning the response.
         deadline = received_at + min(requested, MAX_SAFE_WAIT_SEC) if received_at is not None else None
         return requested, deadline
@@ -452,7 +518,12 @@ def _call_tool(
     if name in {"codex_list_models", "codex_app_models"}:
         return client.list_models()
     if name in {"codex_ask", "codex_run_task"}:
-        requested = _validate_wait(args["sync_wait_sec"], "sync_wait_sec") if "sync_wait_sec" in args else _resolve_sync_wait(None)
+        if "sync_wait_sec" in args:
+            requested: float | None = _validate_wait(args["sync_wait_sec"], "sync_wait_sec")
+        elif _is_native_background_enabled():
+            requested = None
+        else:
+            requested = _resolve_sync_wait(None)
         sync_wait_sec, deadline = wait_budget(requested)
     if name == "codex_ask":
         return client.ask(
@@ -465,6 +536,7 @@ def _call_tool(
             sync_wait_sec=sync_wait_sec,
             deadline=deadline,
             progress_hook=progress_hook,
+            cancel_token=cancel_token,
         )
     if name == "codex_run_task":
         return client.run_task(
@@ -478,6 +550,7 @@ def _call_tool(
             sync_wait_sec=sync_wait_sec,
             deadline=deadline,
             progress_hook=progress_hook,
+            cancel_token=cancel_token,
         )
     if name == "codex_start_task":
         return client.start_task(
@@ -491,8 +564,10 @@ def _call_tool(
         )
     if name == "codex_task_status":
         wait_sec, deadline = wait_budget(_validate_wait(args.get("wait_sec", 0.0), "wait_sec"))
+        assert wait_sec is not None
         return client.task_status(
-            job_id=_require_str(args, "job_id"), wait_sec=wait_sec, deadline=deadline, progress_hook=progress_hook,
+            job_id=_require_str(args, "job_id"), wait_sec=wait_sec, deadline=deadline,
+            progress_hook=progress_hook, cancel_token=cancel_token,
         )
     if name == "codex_cancel_task":
         return client.cancel_task(job_id=_require_str(args, "job_id"))
@@ -502,13 +577,18 @@ def _call_tool(
             thread_id=args.get("thread_id"),
         )
     if name in {"codex_open_monitor", "codex_open_status", "codex_get_telemetry"}:
-        raw_limit = args.get("limit")
-        if raw_limit is None:
-            limit = 60
-        elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1 or raw_limit > 200:
-            raise ValueError("Parameter 'limit' must be an integer between 1 and 200.")
-        else:
-            limit = raw_limit
+        limit = _optional_int(args, "limit", minimum=1, maximum=200, default=60)
+        assert limit is not None
+        if name == "codex_get_telemetry":
+            since_seq = _optional_int(args, "since_seq", minimum=0, maximum=2**62, default=None)
+            wait_ms = _optional_int(args, "wait_ms", minimum=0, maximum=60000, default=0)
+            assert wait_ms is not None
+            return client.get_telemetry(
+                limit=limit,
+                since_seq=since_seq,
+                wait_ms=wait_ms,
+                cancel_token=cancel_token,
+            )
         return client.get_telemetry(limit=limit)
     if name == "codex_clear_telemetry":
         return client.clear_telemetry()
@@ -523,6 +603,7 @@ def handle_message(
     client: CodexAppServerClient, message: dict[str, Any], *,
     received_at: float | None = None, can_wait: bool = True,
     progress_hook: Callable[[str], None] | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> dict[str, Any]:
     method = message.get("method")
     params = message.get("params") or {}
@@ -560,7 +641,10 @@ def handle_message(
         if not isinstance(name, str) or not isinstance(args, dict):
             raise ValueError("Invalid tools/call parameters.")
         try:
-            data = _call_tool(client, name, args, received_at=received_at, can_wait=can_wait, progress_hook=progress_hook)
+            data = _call_tool(
+                client, name, args, received_at=received_at, can_wait=can_wait,
+                progress_hook=progress_hook, cancel_token=cancel_token,
+            )
             return {
                 "content": [{"type": "text", "text": _format_tool_output(name, data)}],
                 "structuredContent": _bound_structured_content(data),
@@ -575,7 +659,10 @@ def _dispatch_request(
     client: CodexAppServerClient, message: dict[str, Any], *,
     received_at: float | None = None, can_wait: bool = True, wait_slot: threading.BoundedSemaphore | None = None,
 ) -> None:
-    reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+    req_id = message["id"]
+    is_tool_call = message.get("method") == "tools/call"
+    cancel_token = _register_inflight(req_id) if is_tool_call else None
+    reply: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}
     params = message.get("params")
     meta = params.get("_meta") if isinstance(params, dict) else None
     token = meta.get("progressToken") if isinstance(meta, dict) else None
@@ -600,7 +687,10 @@ def _dispatch_request(
 
     try:
         hook = notify if isinstance(token, (int, str)) and not isinstance(token, bool) else None
-        reply["result"] = handle_message(client, message, received_at=received_at, can_wait=can_wait, progress_hook=hook)
+        reply["result"] = handle_message(
+            client, message, received_at=received_at, can_wait=can_wait,
+            progress_hook=hook, cancel_token=cancel_token,
+        )
     except LookupError as exc:
         reply["error"] = {"code": -32601, "message": str(exc)}
     except ValueError as exc:
@@ -610,8 +700,11 @@ def _dispatch_request(
     finally:
         with progress_lock:
             stopped = True
+        if cancel_token is not None:
+            _unregister_inflight(req_id, cancel_token)
         try:
-            _write_stdout(reply)
+            if cancel_token is None or not cancel_token.is_cancelled:
+                _write_stdout(reply)
         finally:
             if wait_slot is not None:
                 wait_slot.release()
@@ -625,53 +718,70 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     wait_slots = threading.BoundedSemaphore(MAX_CONCURRENT_WAITS)
-    with (
-        ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl") as control_pool,
-        ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-wait") as wait_pool,
-    ):
-        for raw_line in sys.stdin.buffer:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                message = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                _write_stdout(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": "Invalid JSON."},
-                    }
-                )
-                continue
+    try:
+        with (
+            ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl") as control_pool,
+            ThreadPoolExecutor(max_workers=WAIT_POOL_WORKERS, thread_name_prefix="mcp-wait") as wait_pool,
+        ):
+            for raw_line in sys.stdin.buffer:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    _write_stdout(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Invalid JSON."},
+                        }
+                    )
+                    continue
 
-            if not isinstance(message, dict) or "id" not in message:
-                continue
+                if not isinstance(message, dict):
+                    continue
+                if "id" not in message:
+                    if message.get("method") == "notifications/cancelled":
+                        params = message.get("params") or {}
+                        if isinstance(params, dict) and "requestId" in params:
+                            _cancel_inflight(params["requestId"])
+                    continue
 
-            if message.get("method") == "tools/call":
-                received_at = time.monotonic()
-                params = message.get("params")
-                name = params.get("name") if isinstance(params, dict) else None
-                args = params.get("arguments") if isinstance(params, dict) else None
-                args = args if isinstance(args, dict) else {}
-                requested = 0.0
-                if name in ("codex_ask", "codex_run_task"):
-                    requested = args.get("sync_wait_sec", DEFAULT_SYNC_WAIT_SEC)
-                elif name == "codex_task_status":
-                    requested = args.get("wait_sec", 0.0)
-                can_block = type(requested) in (int, float) and 0 < requested <= MAX_SAFE_WAIT_SEC
-                if can_block and wait_slots.acquire(blocking=False):
-                    try:
-                        wait_pool.submit(
-                            _dispatch_request, client, message, received_at=received_at, wait_slot=wait_slots,
-                        )
-                    except Exception:
-                        wait_slots.release()
-                        raise
+                if message.get("method") == "tools/call":
+                    received_at = time.monotonic()
+                    params = message.get("params")
+                    name = params.get("name") if isinstance(params, dict) else None
+                    args = params.get("arguments") if isinstance(params, dict) else None
+                    args = args if isinstance(args, dict) else {}
+                    if name == "codex_get_telemetry" and isinstance(args.get("wait_ms"), int) and not isinstance(args.get("wait_ms"), bool) and args.get("wait_ms", 0) > 0:
+                        wait_pool.submit(_dispatch_request, client, message, received_at=received_at)
+                        continue
+                    native_bg = name in ("codex_ask", "codex_run_task") and "sync_wait_sec" not in args and _is_native_background_enabled()
+                    requested = 0.0
+                    if name in ("codex_ask", "codex_run_task"):
+                        requested = args.get("sync_wait_sec", DEFAULT_SYNC_WAIT_SEC)
+                    elif name == "codex_task_status":
+                        requested = args.get("wait_sec", 0.0)
+                    can_block = native_bg or (type(requested) in (int, float) and 0 < requested <= MAX_SAFE_WAIT_SEC)
+                    if can_block and wait_slots.acquire(blocking=False):
+                        try:
+                            wait_pool.submit(
+                                _dispatch_request, client, message, received_at=received_at, wait_slot=wait_slots,
+                            )
+                        except Exception:
+                            wait_slots.release()
+                            raise
+                    else:
+                        control_pool.submit(_dispatch_request, client, message, received_at=received_at, can_wait=False)
                 else:
-                    control_pool.submit(_dispatch_request, client, message, received_at=received_at, can_wait=False)
-            else:
-                _dispatch_request(client, message)
+                    _dispatch_request(client, message)
+            _cancel_all_inflight()
+            client.telemetry.wake_waiters()
+    finally:
+        _cancel_all_inflight()
+        client.telemetry.wake_waiters()
+        client.shutdown()
     return 0
 
 
