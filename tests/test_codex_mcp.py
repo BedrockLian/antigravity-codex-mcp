@@ -1253,7 +1253,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         with (
             mock.patch.object(sys, "stdin", mock.Mock(buffer=[json.dumps(request).encode()])),
             mock.patch.object(run_server, "CodexAppServerClient"),
-            mock.patch.object(run_server, "ThreadPoolExecutor", side_effect=[mock.MagicMock(), wait_pool]),
+            mock.patch.object(run_server, "ThreadPoolExecutor", side_effect=[mock.MagicMock(), wait_pool, mock.MagicMock()]),
             mock.patch.object(run_server.threading, "BoundedSemaphore", return_value=slots),
         ):
             with self.assertRaisesRegex(RuntimeError, "submission rejected"):

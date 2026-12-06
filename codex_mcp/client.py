@@ -114,6 +114,7 @@ class CodexAppServerClient:
         self._lifecycle_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._job_cond = threading.Condition(self._state_lock)
         self._next_id = 1
         self._pending: dict[int, _PendingRequest] = {}
         self._thread_queues: dict[str, Queue[dict[str, Any] | None]] = {}
@@ -878,9 +879,8 @@ class CodexAppServerClient:
     ) -> dict[str, Any]:
         route = self.providers.resolve_route(model, thread_id)
         explicit_cwd = bool(isinstance(cwd, str) and cwd.strip())
-        native_bg = sync_wait_sec is None and _is_native_background_enabled()
-        wait_sec: float | None = None if native_bg else _resolve_sync_wait(sync_wait_sec)
-        if deadline is None and wait_sec is not None:
+        wait_sec = _resolve_sync_wait(sync_wait_sec)
+        if deadline is None:
             deadline = time.monotonic() + wait_sec
         job, event, sink = self._launch_job(
             mode="ask", tool="codex_ask", prompt=prompt, cwd=cwd or self._get_ask_cwd(),
@@ -1173,6 +1173,7 @@ class CodexAppServerClient:
             del self._jobs[oldest]
             del self._job_events[oldest]
         self._job_events[job_id].set()
+        self._job_cond.notify_all()
         try:
             self._save_jobs_locked()
         except RuntimeError as exc:
@@ -1227,13 +1228,15 @@ class CodexAppServerClient:
         unsubscribe = None
         if cancel_token is not None:
             job_id = job["job_id"]
-            if cancel_job_on_cancel:
-                def _on_cancel() -> None:
+            def _on_cancel() -> None:
+                with self._job_cond:
+                    self._job_cond.notify_all()
+                if cancel_job_on_cancel:
                     try:
                         self.cancel_task(job_id)
                     except Exception:
                         pass
-                unsubscribe = cancel_token.on_cancel(_on_cancel)
+            unsubscribe = cancel_token.on_cancel(_on_cancel)
         try:
             if cancel_token is None:
                 if wait_sec is None:
@@ -1245,14 +1248,15 @@ class CodexAppServerClient:
                 end_at = None if wait_sec is None else (
                     time.monotonic() + wait_sec if deadline is None else min(time.monotonic() + wait_sec, deadline)
                 )
-                while not event.is_set() and not cancel_token.is_cancelled:
-                    if end_at is None:
-                        event.wait(timeout=0.25)
-                    else:
-                        rem = end_at - time.monotonic()
-                        if rem <= 0.0:
-                            break
-                        event.wait(timeout=min(0.25, rem))
+                with self._job_cond:
+                    while not event.is_set() and not cancel_token.is_cancelled:
+                        if end_at is None:
+                            self._job_cond.wait()
+                        else:
+                            rem = end_at - time.monotonic()
+                            if rem <= 0.0:
+                                break
+                            self._job_cond.wait(timeout=rem)
             if cancel_token is not None and cancel_token.is_cancelled and handoff:
                 raise RuntimeError("Task was cancelled.")
             with self._state_lock:

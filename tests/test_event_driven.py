@@ -91,6 +91,58 @@ class TestEventDrivenUpgrades(unittest.TestCase):
         self.assertIsNone(kwargs["sync_wait_sec"])
         self.assertIsNone(kwargs["deadline"])
 
+    def test_native_background_env_keeps_soft_handoff_for_codex_ask(self) -> None:
+        dummy_client = mock.MagicMock()
+        dummy_client.ask.return_value = {
+            "status": "completed",
+            "thread_id": "th-ask",
+            "model": "gpt-6.2-sol",
+            "reasoning_effort": "medium",
+            "sandbox": "read-only",
+            "text": "ok",
+        }
+        with mock.patch.dict(os.environ, {"CODEX_MCP_NATIVE_BACKGROUND": "1"}):
+            res = run_server.handle_message(
+                dummy_client,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 102,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "codex_ask",
+                        "arguments": {"prompt": "quick question"},
+                    },
+                },
+                received_at=10.0,
+                can_wait=True,
+            )
+        self.assertFalse(res.get("isError", False))
+        _, kwargs = dummy_client.ask.call_args
+        self.assertEqual(kwargs["sync_wait_sec"], codex_mcp_client.DEFAULT_SYNC_WAIT_SEC)
+        self.assertEqual(kwargs["deadline"], 10.0 + codex_mcp_client.DEFAULT_SYNC_WAIT_SEC)
+
+    def test_get_telemetry_degrades_wait_ms_when_can_wait_false(self) -> None:
+        dummy_client = mock.MagicMock()
+        dummy_client.get_telemetry.return_value = {
+            "seq": 3, "active_calls": [], "stats": {}, "history": [], "defaults": {},
+        }
+        res = run_server.handle_message(
+            dummy_client,
+            {
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "codex_get_telemetry",
+                    "arguments": {"limit": 10, "since_seq": 3, "wait_ms": 25000},
+                },
+            },
+            can_wait=False,
+        )
+        self.assertFalse(res.get("isError", False))
+        _, kwargs = dummy_client.get_telemetry.call_args
+        self.assertEqual(kwargs["wait_ms"], 0)
+
     def test_notifications_cancelled_suppresses_reply_and_cancels_wait(self) -> None:
         emitted: list[dict] = []
         started = threading.Event()
@@ -160,11 +212,13 @@ class TestEventDrivenUpgrades(unittest.TestCase):
                     token.cancel()
 
                 threading.Thread(target=_fire, daemon=True).start()
+                t0 = time.monotonic()
                 with self.assertRaisesRegex(RuntimeError, "cancelled"):
                     client._wait_for_job(
                         job, ev, object(), None, None,
                         handoff=True, cancel_token=token, cancel_job_on_cancel=True,
                     )
+                self.assertLess(time.monotonic() - t0, 0.2)
                 mock_cancel.assert_called_once_with("job-c1")
 
     def test_get_telemetry_validates_long_poll_args(self) -> None:

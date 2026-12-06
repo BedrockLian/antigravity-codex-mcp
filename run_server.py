@@ -409,7 +409,8 @@ for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex
 _STDOUT_LOCK = threading.Lock()
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_TOKENS: dict[Any, CancellationToken] = {}
-WAIT_POOL_WORKERS = 16
+WAIT_POOL_WORKERS = 8
+TELEMETRY_POOL_WORKERS = 4
 
 
 def _register_inflight(req_id: Any) -> CancellationToken:
@@ -575,7 +576,7 @@ def _call_tool(
     if name in {"codex_ask", "codex_run_task"}:
         if "sync_wait_sec" in args:
             requested: float | None = _validate_wait(args["sync_wait_sec"], "sync_wait_sec")
-        elif _is_native_background_enabled():
+        elif name == "codex_run_task" and _is_native_background_enabled():
             requested = None
         else:
             requested = _resolve_sync_wait(None)
@@ -644,6 +645,8 @@ def _call_tool(
             since_seq = _optional_int(args, "since_seq", minimum=0, maximum=2**62, default=None)
             wait_ms = _optional_int(args, "wait_ms", minimum=0, maximum=60000, default=0)
             assert wait_ms is not None
+            if not can_wait:
+                wait_ms = 0
             return client.get_telemetry(
                 limit=limit,
                 since_seq=since_seq,
@@ -791,10 +794,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     wait_slots = threading.BoundedSemaphore(MAX_CONCURRENT_WAITS)
+    telemetry_slots = threading.BoundedSemaphore(TELEMETRY_POOL_WORKERS)
     try:
         with (
             ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl") as control_pool,
             ThreadPoolExecutor(max_workers=WAIT_POOL_WORKERS, thread_name_prefix="mcp-wait") as wait_pool,
+            ThreadPoolExecutor(max_workers=TELEMETRY_POOL_WORKERS, thread_name_prefix="mcp-telemetry") as telemetry_pool,
         ):
             for raw_line in sys.stdin.buffer:
                 line = raw_line.strip()
@@ -828,9 +833,18 @@ def main(argv: list[str] | None = None) -> int:
                     args = params.get("arguments") if isinstance(params, dict) else None
                     args = args if isinstance(args, dict) else {}
                     if name == "codex_get_telemetry" and isinstance(args.get("wait_ms"), int) and not isinstance(args.get("wait_ms"), bool) and args.get("wait_ms", 0) > 0:
-                        wait_pool.submit(_dispatch_request, client, message, received_at=received_at)
+                        if telemetry_slots.acquire(blocking=False):
+                            try:
+                                telemetry_pool.submit(
+                                    _dispatch_request, client, message, received_at=received_at, wait_slot=telemetry_slots,
+                                )
+                            except Exception:
+                                telemetry_slots.release()
+                                raise
+                        else:
+                            control_pool.submit(_dispatch_request, client, message, received_at=received_at, can_wait=False)
                         continue
-                    native_bg = name in ("codex_ask", "codex_run_task") and "sync_wait_sec" not in args and _is_native_background_enabled()
+                    native_bg = name == "codex_run_task" and "sync_wait_sec" not in args and _is_native_background_enabled()
                     requested = 0.0
                     if name in ("codex_ask", "codex_run_task"):
                         requested = args.get("sync_wait_sec", DEFAULT_SYNC_WAIT_SEC)

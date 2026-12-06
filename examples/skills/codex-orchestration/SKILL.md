@@ -38,7 +38,7 @@ description: Delegate coding, read-only independent analysis and review to local
 ## 4. 异步生命周期与恢复
 - `codex_run_task` 调用后由 AGY 直接返回原生后台 `taskId` 与 `logUri`（服务端通过 MCP `notifications/progress` 实时写入步骤日志）；禁止使用 `schedule` 或循环调用 `manage_task(status)` / `codex_task_status` 轮询，也禁止把后台交接当成失败重新派发。期间可做独立只读工作，完成后直接结束本轮，等待 AGY 原生完成通知自动唤醒；如需抽查进展可读 `logUri` 或单次查 `manage_task(status)`，如需中止调用 `manage_task(kill)` 触发 MCP `notifications/cancelled` 自动中断 Codex turn。仅在回退使用 `codex_start_task`（或未开启 `CODEX_MCP_NATIVE_BACKGROUND=1` 触发软超时交接）时，按实际 schema 通过 `codex_task_status(job_id=..., wait_sec=120)` / `codex_cancel_task(job_id=...)` 管理。
 - `completed` 表示执行完成而非验收通过；`failed`、`cancelled` 或 `manage_task(kill)` 中止后可能已有部分写入，须检查差异。`cancelling` 不是终态，取消请求后等待实际停止，不能假设已回滚。`interrupted`、连接中断、超时或服务重启后先核实后台任务/进程与工作区状态；无法确认旧任务停止则禁止新写任务或 Neon 接管。状态枚举以实际工具为准，不无限轮询未知状态，明确报告阻塞。
-- 同一工单的定向返工优先复用实际 `thread_id`（工具支持时），直接继续用 `codex_run_task` 走原生后台事件唤醒，保留原限制与本次 cwd，附真实失败输出、核实后的根因、具体修复及验收。不假定旧线程权限安全；新问题和独立审查使用新线程。
+- 同一工单的定向返工或连续分段分析，优先复用实际 `thread_id` 或传入一致的 `session_key`（默认 `ephemeral` 临时会话自动按模块复用，不污染客户端历史；完成后可按需调用 `codex_manage_threads(action="close_project", project=...)` 清理），直接继续用 `codex_run_task` 走原生后台事件唤醒，保留原限制与本次 cwd，附真实失败输出、核实后的根因、具体修复及验收。不假定旧线程权限安全；新问题和独立审查使用新线程。
 - 阶段切换/上下文压缩前记录：批准边界、cwd/基线、`taskId`/`job_id`/`thread_id`、实际模型/档位/sandbox、状态、已验证与未验证项、下一步。恢复后核实真实任务和 Git 状态才继续，禁止凭记忆重新派发。
 
 ## 5. 结果审计、审查与返工
