@@ -37,19 +37,19 @@
 
 ---
 
-## Event-Driven Architecture & Key Fixes (On Top of Upstream `main`)
+## Event-Driven Architecture & Key Fixes (On Top of Upstream `v3.2.0`)
 
-Built directly on top of upstream's task safety hardening, SWR quota cache, and 3-stage refresh UI, this branch adds an end-to-end **zero-polling event-driven workflow** for Antigravity:
+Built directly on top of upstream v3.2.0 (dual-engine providers & read/write Agent Loop, task safety hardening, settings center, SWR quota cache, and 3-stage refresh UI), this branch adds an end-to-end **zero-polling event-driven workflow** for Antigravity:
 
 - **Native Antigravity Background Wakeup (`CODEX_MCP_NATIVE_BACKGROUND=1`)**: Configures `"timeoutSeconds": 3600`, `"CODEX_MCP_NATIVE_BACKGROUND": "1"`, and `"tools": { "codex_run_task": { "background": "always" } }` in [examples/mcp_config.json](./examples/mcp_config.json). Disables premature 120s/150s soft handoff so Antigravity runs `codex_run_task` as a native background task with automatic reactive wakeup (**zero polling turns, zero wasted tokens**), while preserving full backward compatibility when unset.
-- **Cooperative MCP `notifications/cancelled`**: Tracks in-flight tool calls with a `CancellationToken`; cancelling an Antigravity background task (`manage_task(kill)`) immediately triggers `turn/interrupt` on `codex app-server` and suppresses the cancelled reply per MCP spec.
-- **Event-Driven UI Long-Polling**: Adds monotonic `seq` + `threading.Condition` to `TelemetryStore` and `since_seq` / `wait_ms` to `codex_get_telemetry` on a dedicated `mcp-telemetry` thread pool. Sidebar and Dashboard UIs wake within milliseconds on state changes while cutting idle MCP traffic by ~10x.
-- **Full Windows Subprocess Pipe Isolation**: Extends `stdin=subprocess.DEVNULL` + `CREATE_NO_WINDOW` to `codex_mcp/discovery.py` as well as `codex_mcp/git_audit.py` (`GIT_TERMINAL_PROMPT=0`), preventing silent-`stdin` pipe deadlocks.
+- **Cooperative MCP `notifications/cancelled`**: Tracks in-flight tool calls with a `CancellationToken`; cancelling an Antigravity background task (`manage_task(kill)`) immediately triggers `turn/interrupt` on `codex app-server` (or aborts third-party SSE/command trees) and suppresses the cancelled reply per MCP spec.
+- **Event-Driven UI Long-Polling**: Adds monotonic `seq` + `threading.Condition` to `TelemetryStore` and `since_seq` / `wait_ms` to `codex_get_telemetry`. Sidebar and Dashboard UIs wake within milliseconds on state changes while cutting idle MCP traffic by ~10x.
+- **Full Windows Subprocess Pipe Isolation**: Extends `stdin=subprocess.DEVNULL` + `CREATE_NO_WINDOW` across `codex_mcp/discovery.py`, `codex_mcp/git_audit.py` (`GIT_TERMINAL_PROMPT=0`), and `codex_mcp/agent_tools.py`, preventing silent-`stdin` pipe deadlocks and console window flashes.
 - **Single-Source Orchestration Protocol**: Removed the redundant always-on `examples/rules/codex-orchestrator.md` rule and consolidated into [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md).
 
 ---
 
-## Interface Preview (v2.2 Frosted Graphite · 7-State Morphing Orb + Micro-Interactions + 5h/Weekly Quota)
+## Interface Preview (v3.2 Dual-Engine Providers · DeepSeek Preset + 7-State Morphing Orb + 5h/Weekly Quota)
 
 Clean separation of concerns: the **right auxiliary pane (`codex_open_status`)** shows only active/latest task execution with a compact 36px **7-state phase-aware morphing orb**, while the **global dashboard (`codex_open_monitor`)** presents 28px mini ring quota gauges, 7-day charts with frosted tooltips, history, and thread controls—all with zero-flicker DOM diffing and automatic background sleep.
 
@@ -69,6 +69,27 @@ Reads live subscription rate limits directly from OpenAI's official local `codex
 
 ### Global Dashboard — Dark Theme
 ![Codex Monitor Dark](./docs/images/dashboard-dark.png)
+
+### Third-Party / Relay Providers & DeepSeek Support (v3.0–v3.2)
+
+Run **DeepSeek Official** (`https://api.deepseek.com`, `deepseek-reasoner` & `deepseek-chat`) or any OpenAI-compatible relay alongside Official Codex in strict isolation without modifying `~/.codex/config.toml`—now supporting **both read-only inspection (`codex_ask`) and full `workspace-write` coding tasks (`codex_run_task` / `codex_start_task`)**:
+- **Zero-Dependency SSE Engine & Local Tool-Calling Loop (`codex_mcp/providers.py`, `codex_mcp/agent_tools.py`)**: Streams `/v1/chat/completions` (with automatic non-SSE JSON fallback), preserves DeepSeek `reasoning_content` across tool turns, compacts older tool outputs, and provides sandboxed workspace tools (`list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`, cancellable `run_command`) with `.git/` write protection, dangerous-command blocking, and Git change auditing.
+- **Key Isolation & Granular Tool Policies**: Stored locally in `~/.gemini/config/codex-mcp-providers.json` (raw keys or `env:VAR_NAME`), managed exclusively via `codex_app_providers` so main LLMs never see secrets. Configure per-provider `tool_mode` (`auto`, `write_no_cmd`, `read_only`, `disabled`) and `max_tool_rounds` in Monitor UI, plus global workspace-write / shell toggles via `codex_app_settings`.
+- **Autonomous Routing & Session Hygiene**: Enabled provider models appear in `codex_list_models` under `<provider_id>/<model_id>` and route across `codex_ask`, `codex_run_task`, and `codex_start_task`. MCP threads default to `ephemeral: true` (set `CODEX_PERSIST_THREADS=1` to persist) while `session_key`, project filtering, tool-call counters, and "By Thread" timeline grouping keep multi-turn work organized.
+
+![Codex Monitor Providers](./docs/images/dashboard-providers.png)
+
+### Real-World Usage in Google Antigravity
+
+Live split-pane view during an active multi-phase Antigravity Orchestrator workflow:
+
+- **Antigravity Orchestrator + `Codex Status` Right Sidebar**: Keeps the main chat clean while the right pane tracks the 7-state particle orb, provider/model badges, `#session_key` tag, and step checklist:
+
+![Real Usage Sidebar](./docs/images/real-usage-sidebar.jpg)
+
+- **`Codex Monitor` Live Overview**: Shows active task streaming, live step timeline, official 5h/weekly quota gauges, and 7-day usage metrics:
+
+![Real Usage Monitor](./docs/images/real-usage-monitor.jpg)
 
 ---
 

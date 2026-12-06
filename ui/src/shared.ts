@@ -64,6 +64,8 @@ export interface CodexCallPayload {
 
 export interface TelemetryModelBucket {
   model: string;
+  provider?: string;
+  provider_kind?: string;
   calls: number;
   completed: number;
   failed: number;
@@ -80,6 +82,10 @@ export interface TelemetryRecord {
   date: string;
   tool: string;
   status: string;
+  provider?: string;
+  provider_kind?: string;
+  project?: string;
+  session_key?: string | null;
   model: string;
   reasoning_effort: string;
   sandbox: string;
@@ -88,6 +94,7 @@ export interface TelemetryRecord {
   duration_ms: number;
   elapsed_ms?: number;
   token_usage?: TokenUsage | null;
+  tool_calls_count?: number;
   prompt_preview: string;
   summary_preview: string;
   progress_note?: string;
@@ -129,8 +136,12 @@ export interface ModelListPayload {
   configured_default_model?: string | null;
   models: {
     id: string;
+    raw_id?: string;
     display_name: string;
     description: string;
+    provider?: string;
+    provider_name?: string;
+    provider_kind?: string;
     default_reasoning_effort?: string | null;
     supported_reasoning_efforts: string[];
     is_cli_default: boolean;
@@ -143,6 +154,12 @@ export interface ThreadListPayload {
   count: number;
   threads: {
     thread_id: string;
+    provider?: string;
+    provider_name?: string;
+    provider_kind?: string;
+    project?: string;
+    session_key?: string | null;
+    ephemeral?: boolean;
     model?: string | null;
     reasoning_effort?: string | null;
     cwd: string;
@@ -150,11 +167,92 @@ export interface ThreadListPayload {
   }[];
 }
 
+export interface ProviderItem {
+  id: string;
+  name: string;
+  kind: "deepseek" | "relay" | string;
+  enabled: boolean;
+  base_url: string;
+  key_mode: "raw" | "env";
+  api_key_masked: string;
+  has_api_key: boolean;
+  models: string[];
+  headers: Record<string, string>;
+  insecure_skip_verify?: boolean;
+  tool_mode?: "auto" | "write_no_cmd" | "read_only" | "disabled";
+  max_tool_rounds?: number;
+  last_latency_ms?: number | null;
+  last_check?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ProviderPreset {
+  id: string;
+  name: string;
+  kind: "deepseek" | "relay";
+  base_url: string;
+  models: string[];
+}
+
+export interface ProvidersPayload {
+  action?: string;
+  config_path: string;
+  presets: Record<string, ProviderPreset>;
+  providers: ProviderItem[];
+  provider?: ProviderItem;
+}
+
+export interface ProviderTestPayload {
+  action?: string;
+  ok: boolean;
+  provider_id?: string;
+  latency_ms?: number;
+  status_code?: number;
+  model_count?: number | null;
+  message: string;
+}
+
 export interface QuotaWindow {
   used_percent: number;
   remaining_percent: number;
   window_minutes: number;
   resets_at?: number | null;
+}
+
+export interface DeepSeekBalanceInfo {
+  currency: string;
+  total_balance: string;
+  granted_balance?: string;
+  topped_up_balance?: string;
+}
+
+export interface DeepSeekBalancePayload {
+  available: boolean;
+  configured?: boolean;
+  provider_id?: string;
+  provider_name?: string;
+  is_available?: boolean;
+  balances?: DeepSeekBalanceInfo[];
+  fetched_at?: number;
+  reason?: string;
+}
+
+export interface SettingDefinition {
+  key: string;
+  type: "bool" | string;
+  default: boolean;
+  group: string;
+  label_zh: string;
+  label_en: string;
+  desc_zh: string;
+  desc_en: string;
+}
+
+export interface SettingsPayload {
+  action?: string;
+  config_path: string;
+  values: Record<string, boolean>;
+  definitions: SettingDefinition[];
 }
 
 export interface QuotaPayload {
@@ -167,6 +265,7 @@ export interface QuotaPayload {
   reset_credits_available?: number;
   fetched_at?: number;
   reason?: string;
+  deepseek_balance?: DeepSeekBalancePayload | null;
 }
 
 export interface HealthPayload {
@@ -515,6 +614,8 @@ export const FROSTED_BASE_CSS = `
   --fg-warn: #d97706;
   --fg-err: #dc2626;
   --fg-info: #0284c7;
+  --fg-deepseek: #4f46e5;
+  --fg-relay: #0d9488;
   --fg-bar-1: #2563eb;
   --fg-bar-2: #10b981;
   --fg-shadow: 0 1px 2px rgba(15, 23, 42, 0.035), 0 6px 18px rgba(15, 23, 42, 0.035);
@@ -541,6 +642,8 @@ export const FROSTED_BASE_CSS = `
   --fg-warn: #fbbf24;
   --fg-err: #f87171;
   --fg-info: #38bdf8;
+  --fg-deepseek: #818cf8;
+  --fg-relay: #2dd4bf;
   --fg-bar-1: #60a5fa;
   --fg-bar-2: #34d399;
   --fg-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 10px 28px rgba(0, 0, 0, 0.34);
@@ -659,6 +762,8 @@ html, body {
 .pill-ok { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 12%, transparent); border-color: color-mix(in srgb, var(--fg-ok) 26%, transparent); }
 .pill-err { color: var(--fg-err); background: color-mix(in srgb, var(--fg-err) 12%, transparent); border-color: color-mix(in srgb, var(--fg-err) 26%, transparent); }
 .pill-official { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 10%, transparent); border-color: color-mix(in srgb, var(--fg-ok) 22%, transparent); }
+.pill-deepseek { color: var(--fg-deepseek); background: color-mix(in srgb, var(--fg-deepseek) 12%, transparent); border-color: color-mix(in srgb, var(--fg-deepseek) 26%, transparent); }
+.pill-relay { color: var(--fg-relay); background: color-mix(in srgb, var(--fg-relay) 12%, transparent); border-color: color-mix(in srgb, var(--fg-relay) 26%, transparent); }
 
 .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
 .dot-pulse { animation: fg-pulse 1.6s ease-in-out infinite; }

@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v3.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Tests & UI Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI bundles
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - name: Verify prebuilt bundles are non-empty
+        run: |
+          test -s ui/dist/sidebar.html
+          test -s ui/dist/dashboard.html
+
+  release:
+    name: Publish GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Extract changelog notes & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_INPUT: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$TAG_INPUT" ]; then
+            TAG="$TAG_INPUT"
+          else
+            TAG="$REF_NAME"
+          fi
+          VERSION="${TAG#v}"
+          echo "Publishing release for tag: $TAG (version: $VERSION)"
+
+          python - "$VERSION" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version = sys.argv[1]
+          changelog = pathlib.Path("CHANGELOG.md")
+          out = pathlib.Path("release_notes.md")
+          if not changelog.is_file():
+              sys.exit(0)
+
+          text = changelog.read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          if match:
+              body = match.group(1).strip()
+              if body:
+                  out.write_text(body + "\n", encoding="utf-8")
+          PY
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ -s release_notes.md ]; then
+              gh release edit "$TAG" --title "$TAG" --notes-file release_notes.md --latest
+            else
+              gh release edit "$TAG" --title "$TAG" --latest
+            fi
+          else
+            if [ -s release_notes.md ]; then
+              gh release create "$TAG" --title "$TAG" --notes-file release_notes.md --latest
+            else
+              gh release create "$TAG" --title "$TAG" --generate-notes --latest
+            fi
+          fi

@@ -1291,6 +1291,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_clear_telemetry",
                 "codex_app_health",
                 "codex_app_quota",
+                "codex_app_providers",
+                "codex_app_settings",
                 "codex_app_models",
                 "codex_app_threads",
             ],
@@ -1312,6 +1314,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(by_name["codex_get_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_clear_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_app_quota"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertEqual(by_name["codex_app_providers"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertEqual(by_name["codex_app_settings"]["_meta"]["ui"]["visibility"], ["app"])
         for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
@@ -1333,12 +1337,26 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "primary": {"remaining_percent": 95, "used_percent": 5, "window_minutes": 300},
             "secondary": {"remaining_percent": 66, "used_percent": 34, "window_minutes": 10080},
         }
+        client.manage_providers.return_value = {
+            "action": "list",
+            "config_path": "providers.json",
+            "presets": {},
+            "providers": [{"id": "deepseek", "api_key_masked": "sk-1****5678"}],
+        }
+        client.manage_settings.return_value = {
+            "action": "get",
+            "config_path": "settings.json",
+            "values": {"show_codex_quota": True},
+            "definitions": [],
+        }
         for name, arguments, data, header in (
             ("codex_app_models", {}, client.list_models.return_value, "[Codex Default Model: test-model"),
             ("codex_app_threads", {"action": "close", "thread_id": "th-1"}, client.manage_threads.return_value,
              "[Codex Threads Action: close]"),
             ("codex_app_health", {}, client.run_doctor.return_value, "[Codex Health: OK | Protocol: codex app-server --stdio"),
             ("codex_app_quota", {"force": True}, client.get_rate_limits.return_value, "[Codex Quota | 5h Remaining: 95% | Weekly Remaining: 66%]"),
+            ("codex_app_providers", {"action": "list"}, client.manage_providers.return_value, "[Codex Providers Action: list | Count: 1]"),
+            ("codex_app_settings", {"action": "get"}, client.manage_settings.return_value, "[Codex Settings Action: get]"),
         ):
             with self.subTest(name=name):
                 result = run_server.handle_message(client, {
@@ -1350,6 +1368,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client.manage_threads.assert_called_once_with(action="close", thread_id="th-1")
         client.run_doctor.assert_called_once_with()
         client.get_rate_limits.assert_called_once_with(force=True)
+        client.manage_providers.assert_called_once_with(action="list", provider_id=None, enabled=None, provider=None)
+        client.manage_settings.assert_called_once_with(action="get", values=None)
 
     def test_doctor_cli_prints_json_and_returns_health_status(self) -> None:
         for ok in (True, False):
@@ -1390,6 +1410,695 @@ class TestMcpFramingAndApps(unittest.TestCase):
         )
         self.assertEqual(card_read["contents"][0]["mimeType"], run_server.MIME_MCP_APP)
         self.assertIn("<!doctype html>", card_read["contents"][0]["text"].lower())
+
+
+class TestThirdPartyProvidersAndDeepSeek(unittest.TestCase):
+    def test_provider_store_crud_key_masking_and_env_resolution(self) -> None:
+        from codex_mcp.providers import ProviderStore, mask_api_key, resolve_api_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "providers.json"
+            store = ProviderStore(store_path)
+            saved = store.upsert(
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "base_url": "https://api.deepseek.com/",
+                    "api_key": "sk-ds-1234567890abcdef",
+                    "models": ["deepseek-reasoner", "deepseek-chat", "deepseek-chat"],
+                }
+            )
+            self.assertEqual(saved["id"], "deepseek")
+            self.assertEqual(saved["kind"], "deepseek")
+            self.assertEqual(saved["base_url"], "https://api.deepseek.com")
+            self.assertEqual(saved["models"], ["deepseek-reasoner", "deepseek-chat"])
+            self.assertEqual(saved["api_key_masked"], "sk-d****cdef")
+            self.assertNotIn("api_key", saved)
+            self.assertNotIn("1234567890ab", json.dumps(saved))
+
+            # Updating without changing key preserves the stored secret.
+            updated = store.upsert(
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek V3/R1",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key": mask_api_key("sk-ds-1234567890abcdef"),
+                    "models": ["deepseek-reasoner"],
+                }
+            )
+            self.assertEqual(updated["name"], "DeepSeek V3/R1")
+            self.assertEqual(store.get_raw("deepseek")["api_key"], "sk-ds-1234567890abcdef")
+
+            with self.assertRaises(ValueError):
+                store.upsert({"id": "codex", "base_url": "https://example.com", "api_key": "sk-123", "models": ["x"]})
+
+            with mock.patch.dict(os.environ, {"TEST_DS_KEY": "sk-env-secret-9999"}):
+                self.assertEqual(resolve_api_key("env:TEST_DS_KEY"), "sk-env-secret-9999")
+                self.assertEqual(mask_api_key("env:TEST_DS_KEY"), "env:TEST_DS_KEY")
+
+            store.toggle("deepseek", False)
+            self.assertFalse(store.list_public()[0]["enabled"])
+            self.assertTrue(store.delete("deepseek"))
+            self.assertEqual(store.list_public(), [])
+
+    def test_deepseek_sse_streaming_routing_and_followup_threads(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore
+
+        class FakeSSEResponse:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = lines
+                self.status = 200
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProviderStore(Path(tmp) / "providers.json")
+            store.upsert(
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key": "sk-secret-key-for-unit-test",
+                    "models": ["deepseek-reasoner", "deepseek-chat"],
+                }
+            )
+            client = codex_client.CodexAppServerClient()
+            client._jobs_path = Path(tmp) / "jobs.json"
+            client._jobs.clear()
+            client._finished_jobs.clear()
+            client._job_events.clear()
+            client.telemetry = codex_client.TelemetryStore(Path(tmp) / "telemetry.jsonl")
+            client.providers = ProviderManager(store=store, telemetry=client.telemetry)
+
+            # list_models merges official Codex + DeepSeek models
+            with (
+                mock.patch.object(client, "ensure_started"),
+                mock.patch.object(client, "_request", return_value={"data": [{"id": "gpt-6.2-sol", "isDefault": True}]}),
+                mock.patch.object(codex_mcp_client, "read_codex_defaults", return_value={"default_model": "gpt-6.2-sol"}),
+                mock.patch.object(codex_client.CodexAppServerClient, "codex_exe", new_callable=mock.PropertyMock, return_value="codex.exe"),
+            ):
+                listed = client.list_models()
+            ids = [m["id"] for m in listed["models"]]
+            self.assertIn("gpt-6.2-sol", ids)
+            self.assertIn("deepseek/deepseek-reasoner", ids)
+            self.assertIn("deepseek/deepseek-chat", ids)
+
+            turn1_sse = [
+                b'data: {"choices":[{"delta":{"reasoning_content":"Let me analyze step 1."}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"DeepSeek "}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"conclusion."}}],"usage":{"prompt_tokens":120,"completion_tokens":45,"prompt_cache_hit_tokens":60,"completion_tokens_details":{"reasoning_tokens":30},"total_tokens":165}}\n',
+                b"data: [DONE]\n",
+            ]
+            turn2_sse = [
+                b'data: {"choices":[{"delta":{"content":"Follow-up answer."}}],"usage":{"prompt_tokens":180,"completion_tokens":20,"total_tokens":200}}\n',
+                b"data: [DONE]\n",
+            ]
+            seen_payloads: list[dict] = []
+
+            def fake_urlopen(req, timeout=None, context=None):
+                seen_payloads.append(json.loads(req.data.decode("utf-8")))
+                return FakeSSEResponse(turn1_sse if len(seen_payloads) == 1 else turn2_sse)
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_urlopen):
+                res1 = client.ask(prompt="Compare architectures", model="deepseek/deepseek-reasoner")
+                self.assertEqual(res1["status"], "completed")
+                self.assertEqual(res1["provider"], "deepseek")
+                self.assertEqual(res1["model"], "deepseek/deepseek-reasoner")
+                self.assertEqual(res1["reasoning_effort"], "reasoning")
+                self.assertEqual(res1["text"], "DeepSeek conclusion.")
+                self.assertEqual(res1["token_usage"]["reasoning_output_tokens"], 30)
+                self.assertTrue(res1["thread_id"].startswith("ext-deepseek-"))
+
+                # Follow-up turn routes via thread_id even without repeating model
+                res2 = client.ask(prompt="Elaborate point 2", thread_id=res1["thread_id"])
+                self.assertEqual(res2["text"], "Follow-up answer.")
+                self.assertEqual(len(seen_payloads[1]["messages"]), 3)
+                self.assertEqual(seen_payloads[1]["messages"][1]["content"], "DeepSeek conclusion.")
+
+            threads = client.manage_threads("list")
+            self.assertEqual(threads["count"], 1)
+            self.assertEqual(threads["threads"][0]["provider"], "deepseek")
+            self.assertEqual(threads["threads"][0]["turn_count"], 2)
+
+            closed = client.manage_threads("close", thread_id=res1["thread_id"])
+            self.assertTrue(closed["closed"])
+            self.assertEqual(client.manage_threads("list")["count"], 0)
+
+            deadline = time.monotonic() + 2.0
+            snap = client.telemetry.get_snapshot()
+            while (snap["stats"]["total_calls"] < 2 or snap["active_calls"]) and time.monotonic() < deadline:
+                time.sleep(0.01)
+                snap = client.telemetry.get_snapshot()
+            self.assertEqual(snap["stats"]["total_calls"], 2)
+            self.assertEqual(snap["history"][0]["provider"], "deepseek")
+            client.shutdown()
+
+    def test_ephemeral_default_session_key_reuse_and_close_project(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_a = Path(tmp) / "alpha-app"
+            proj_b = Path(tmp) / "beta-app"
+            proj_a.mkdir()
+            proj_b.mkdir()
+
+            client = codex_client.CodexAppServerClient()
+            client._jobs_path = Path(tmp) / "jobs.json"
+            client._jobs.clear()
+            client._finished_jobs.clear()
+            client._job_events.clear()
+            client.telemetry = codex_client.TelemetryStore(Path(tmp) / "telemetry.jsonl")
+
+            store = ProviderStore(Path(tmp) / "providers.json")
+            store.upsert(
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key": "sk-test-session-key-1234",
+                    "models": ["deepseek-chat"],
+                }
+            )
+            client.providers = ProviderManager(store=store, telemetry=client.telemetry)
+
+            thread_starts: list[dict] = []
+            turn_starts: list[dict] = []
+            counter = 0
+
+            def fake_request(method: str, params: dict, timeout_sec: float = 30.0):
+                nonlocal counter
+                if method == "thread/start":
+                    counter += 1
+                    tid = f"thr-{counter}"
+                    thread_starts.append(params)
+                    return {"thread": {"id": tid}, "cwd": params["cwd"], "sandbox": {"type": params["sandbox"]}}
+                if method == "turn/start":
+                    turn_starts.append(params)
+                    tid = params["threadId"]
+                    q = client._thread_queues[tid]
+                    q.put({"method": "item/completed", "params": {"threadId": tid, "turnId": "t1", "item": {"type": "agentMessage", "phase": "final_answer", "text": f"ok-{tid}"}}})
+                    q.put({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "t1", "status": "completed"}}})
+                    return {"turn": {"id": "t1"}}
+                return {}
+
+            with (
+                mock.patch.object(client, "ensure_started"),
+                mock.patch.object(client, "_request", side_effect=fake_request),
+            ):
+                # 1. Default ephemeral=True + same session_key in proj_a reuses single thread
+                r1 = client.ask(prompt="step 1", cwd=str(proj_a), session_key="design-doc")
+                r2 = client.ask(prompt="step 2", cwd=str(proj_a), session_key="design-doc")
+                self.assertEqual(r1["thread_id"], "thr-1")
+                self.assertEqual(r2["thread_id"], "thr-1")
+                self.assertTrue(thread_starts[0]["ephemeral"])
+
+                # 2. Different session_key or different project allocates separate threads
+                r3 = client.ask(prompt="other topic", cwd=str(proj_a), session_key="bugfix")
+                r4 = client.ask(prompt="beta task", cwd=str(proj_b), session_key="design-doc")
+                self.assertEqual(r3["thread_id"], "thr-2")
+                self.assertEqual(r4["thread_id"], "thr-3")
+
+                # 3. CODEX_PERSIST_THREADS=1 flips ephemeral to False
+                with mock.patch.dict(os.environ, {"CODEX_PERSIST_THREADS": "1"}):
+                    r5 = client.ask(prompt="persist", cwd=str(proj_b), session_key="persist-one")
+                self.assertEqual(r5["thread_id"], "thr-4")
+                self.assertFalse(thread_starts[-1]["ephemeral"])
+
+            # Verify external provider thread also tracks project + session_key
+            class FakeSSEResponse:
+                status = 200
+                def __iter__(self):
+                    return iter([
+                        b'data: {"choices":[{"delta":{"content":"ds reply"}}]}\n',
+                        b"data: [DONE]\n",
+                    ])
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", return_value=FakeSSEResponse()):
+                ds1 = client.ask(prompt="ds 1", cwd=str(proj_a), model="deepseek/deepseek-chat", session_key="review")
+                ds2 = client.ask(prompt="ds 2", cwd=str(proj_a), model="deepseek/deepseek-chat", session_key="review")
+            self.assertEqual(ds1["thread_id"], ds2["thread_id"])
+
+            # Verify manage_threads("list") includes project/session_key/ephemeral and close_project removes only proj_a
+            listed = client.manage_threads("list")
+            self.assertEqual(listed["count"], 5)
+            closed_proj = client.manage_threads("close_project", project="alpha-app")
+            self.assertEqual(closed_proj["closed_count"], 3)
+            remaining = client.manage_threads("list")
+            self.assertEqual(remaining["count"], 2)
+            self.assertTrue(all(t["project"] == "beta-app" for t in remaining["threads"]))
+
+            # Wait briefly for async telemetry flush before checking and cleanup
+            deadline = time.monotonic() + 2.0
+            snap = client.telemetry.get_snapshot()
+            while (snap["stats"]["total_calls"] < 7 or snap["active_calls"]) and time.monotonic() < deadline:
+                time.sleep(0.01)
+                snap = client.telemetry.get_snapshot()
+            self.assertEqual(snap["stats"]["total_calls"], 7)
+            self.assertEqual(snap["history"][0]["project"], "alpha-app")
+            self.assertEqual(snap["history"][0]["session_key"], "review")
+            client.shutdown()
+
+    def test_fetch_remote_models_parses_dedupes_and_masks_errors(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore
+
+        class FakeModelsResp:
+            status = 200
+            def read(self):
+                return json.dumps({
+                    "object": "list",
+                    "data": [
+                        {"id": "claude-sonnet-4"},
+                        {"id": "deepseek-v4-pro"},
+                        {"id": "claude-sonnet-4"},
+                        {"id": "gpt-5.4"},
+                    ],
+                }).encode("utf-8")
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProviderStore(Path(tmp) / "providers.json")
+            mgr = ProviderManager(store=store)
+            draft = {
+                "id": "haitai",
+                "name": "HAITAI",
+                "base_url": "https://ht.example.com:3000/v1",
+                "api_key": "sk-secret-relay-key-9999",
+            }
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", return_value=FakeModelsResp()):
+                res = mgr.manage("fetch_models", provider=draft)
+            self.assertEqual(res["action"], "fetch_models")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["count"], 3)
+            self.assertEqual(res["models"], ["claude-sonnet-4", "deepseek-v4-pro", "gpt-5.4"])
+
+            # Error text must mask secret key
+            with mock.patch(
+                "codex_mcp.providers.urllib.request.urlopen",
+                side_effect=RuntimeError("Bearer sk-secret-relay-key-9999 refused"),
+            ):
+                err_res = mgr.manage("fetch_models", provider=draft)
+            self.assertFalse(err_res["ok"])
+            self.assertNotIn("sk-secret-relay-key-9999", err_res["message"])
+            self.assertIn("sk-s****9999", err_res["message"])
+
+    def test_ssl_context_deepseek_balance_and_extensible_settings(self) -> None:
+        import ssl
+        from codex_mcp.providers import ProviderManager, ProviderStore, _build_ssl_context
+        from codex_mcp.settings import SettingsStore
+
+        default_ctx = _build_ssl_context(insecure_skip_verify=False)
+        self.assertEqual(default_ctx.verify_mode, ssl.CERT_REQUIRED)
+        strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+        if strict_flag:
+            self.assertEqual(default_ctx.verify_flags & strict_flag, 0)
+
+        insecure_ctx = _build_ssl_context(insecure_skip_verify=True)
+        self.assertEqual(insecure_ctx.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(insecure_ctx.check_hostname)
+
+        class FakeBalanceResp:
+            status = 200
+            def read(self):
+                return json.dumps({
+                    "is_available": True,
+                    "balance_infos": [
+                        {"currency": "CNY", "total_balance": "42.50", "granted_balance": "2.50", "topped_up_balance": "40.00"}
+                    ],
+                }).encode("utf-8")
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pstore = ProviderStore(Path(tmp) / "providers.json")
+            pstore.upsert({
+                "id": "deepseek",
+                "name": "DeepSeek 官方",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-ds-balance-secret-7777",
+                "models": ["deepseek-chat"],
+            })
+            mgr = ProviderManager(store=pstore)
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", return_value=FakeBalanceResp()):
+                bal = mgr.get_deepseek_balance()
+            self.assertTrue(bal["available"])
+            self.assertEqual(bal["balances"][0]["total_balance"], "42.50")
+
+            sstore = SettingsStore(Path(tmp) / "settings.json")
+            self.assertTrue(sstore.get_bool("fresh_quota_on_open"))
+            sstore.update({"show_deepseek_balance": False, "ephemeral_threads": False})
+            reloaded = SettingsStore(Path(tmp) / "settings.json")
+            self.assertFalse(reloaded.get_bool("show_deepseek_balance"))
+            self.assertFalse(reloaded.get_bool("ephemeral_threads"))
+            with self.assertRaises(ValueError):
+                reloaded.update({"unknown_toggle": True})
+
+            client = codex_client.CodexAppServerClient()
+            client.settings = reloaded
+            with mock.patch.dict(os.environ, {"CODEX_PERSIST_THREADS": ""}):
+                self.assertTrue(client._persist_threads())
+            client.shutdown()
+
+    def test_agent_tools_sandbox_and_path_boundary(self) -> None:
+        from codex_mcp.agent_tools import execute_workspace_tool, get_tool_schemas
+
+        self.assertEqual([t["function"]["name"] for t in get_tool_schemas("read-only")], ["list_dir", "read_file", "search_files"])
+        self.assertEqual(
+            [t["function"]["name"] for t in get_tool_schemas("workspace-write")],
+            ["list_dir", "read_file", "search_files", "write_file", "edit_file", "delete_file", "run_command"],
+        )
+        self.assertNotIn(
+            "run_command",
+            [t["function"]["name"] for t in get_tool_schemas("workspace-write", allow_run_command=False)],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("VALUE = 1\nVALUE_2 = 1\n", encoding="utf-8")
+            (root / "blob.bin").write_bytes(b"\x00\x01\x02")
+            (root / ".git").mkdir()
+            (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+            listed, kind, _ = execute_workspace_tool("list_dir", {"path": "."}, cwd=tmp, sandbox="read-only")
+            self.assertEqual(kind, "plan")
+            self.assertIn("src/", listed)
+
+            read_out, _, _ = execute_workspace_tool("read_file", {"path": "src/app.py"}, cwd=tmp, sandbox="read-only")
+            self.assertIn("1: VALUE = 1", read_out)
+
+            search_out, skind, _ = execute_workspace_tool("search_files", {"pattern": "VALUE = 1", "glob": "*.py"}, cwd=tmp, sandbox="read-only")
+            self.assertEqual(skind, "webSearch")
+            self.assertIn("src/app.py:1: VALUE = 1", search_out)
+
+            # Binary file & path escape & .git protection must fail safely
+            bin_err, _, _ = execute_workspace_tool("read_file", {"path": "blob.bin"}, cwd=tmp, sandbox="read-only")
+            self.assertIn("binary", json.loads(bin_err)["error"].lower())
+            esc_err, _, _ = execute_workspace_tool("read_file", {"path": "../outside.txt"}, cwd=tmp, sandbox="read-only")
+            self.assertIn("escapes", json.loads(esc_err)["error"].lower())
+            git_err, _, _ = execute_workspace_tool("write_file", {"path": ".git/hooks/pre-commit", "content": "echo hi"}, cwd=tmp, sandbox="workspace-write")
+            self.assertIn(".git", json.loads(git_err)["error"])
+
+            # Write tools blocked in read-only sandbox
+            blocked, bkind, _ = execute_workspace_tool("write_file", {"path": "x.txt", "content": "hi"}, cwd=tmp, sandbox="read-only")
+            self.assertEqual(bkind, "fileChange")
+            self.assertIn("blocked", json.loads(blocked)["error"].lower())
+            self.assertFalse((root / "x.txt").exists())
+
+            # Write, ambiguous vs exact edit, and run_command in workspace-write
+            w_out, w_kind, _ = execute_workspace_tool("write_file", {"path": "sub/note.txt", "content": "alpha\nbeta\n"}, cwd=tmp, sandbox="workspace-write")
+            self.assertEqual(w_kind, "fileChange")
+            self.assertTrue(json.loads(w_out)["ok"])
+
+            ambig_out, _, _ = execute_workspace_tool("edit_file", {"path": "src/app.py", "old_text": "= 1", "new_text": "= 2"}, cwd=tmp, sandbox="workspace-write")
+            self.assertIn("matched 2 times", json.loads(ambig_out)["error"])
+
+            ed_out, ed_kind, _ = execute_workspace_tool("edit_file", {"path": "src/app.py", "old_text": "VALUE = 1", "new_text": "VALUE = 42"}, cwd=tmp, sandbox="workspace-write")
+            self.assertEqual(ed_kind, "fileChange")
+            self.assertTrue(json.loads(ed_out)["ok"])
+            self.assertIn("VALUE = 42", (root / "src" / "app.py").read_text(encoding="utf-8"))
+
+            cmd_out, cmd_kind, _ = execute_workspace_tool(
+                "run_command",
+                {"command": f'"{sys.executable}" -c "import pathlib; print(len(pathlib.Path(\'sub/note.txt\').read_text()))"'},
+                cwd=tmp,
+                sandbox="workspace-write",
+            )
+            self.assertEqual(cmd_kind, "commandExecution")
+            cmd_json = json.loads(cmd_out)
+            self.assertEqual(cmd_json["exit_code"], 0)
+            self.assertIn("11", cmd_json["stdout"])
+
+            # delete_file removes files safely and blocks directories
+            del_dir_err, _, _ = execute_workspace_tool("delete_file", {"path": "sub"}, cwd=tmp, sandbox="workspace-write")
+            self.assertIn("directory", json.loads(del_dir_err)["error"].lower())
+            del_ok, _, _ = execute_workspace_tool("delete_file", {"path": "sub/note.txt"}, cwd=tmp, sandbox="workspace-write")
+            self.assertTrue(json.loads(del_ok)["deleted"])
+            self.assertFalse((root / "sub" / "note.txt").exists())
+
+            # Dangerous commands and allow_run_command=False are blocked
+            danger_out, _, _ = execute_workspace_tool("run_command", {"command": "git push --force origin main"}, cwd=tmp, sandbox="workspace-write")
+            self.assertIn("blocked", json.loads(danger_out)["error"].lower())
+            no_cmd_out, _, _ = execute_workspace_tool("run_command", {"command": "echo hi"}, cwd=tmp, sandbox="workspace-write", allow_run_command=False)
+            self.assertIn("disabled", json.loads(no_cmd_out)["error"].lower())
+
+            # Cancellable subprocess aborts quickly when cancel_check flips True
+            started = time.monotonic()
+            checks = 0
+            def flip_cancel():
+                nonlocal checks
+                checks += 1
+                return checks >= 2
+
+            with self.assertRaises(InterruptedError):
+                execute_workspace_tool(
+                    "run_command",
+                    {"command": f'"{sys.executable}" -c "import time; time.sleep(15)"'},
+                    cwd=tmp,
+                    sandbox="workspace-write",
+                    cancel_check=flip_cancel,
+                )
+            self.assertLess(time.monotonic() - started, 4.0)
+
+    def test_third_party_tool_calling_loop_read_and_write_tasks(self) -> None:
+        import io
+        import urllib.error
+        from codex_mcp.providers import ProviderManager, ProviderStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            target_file = repo / "calc.py"
+            target_file.write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            pstore = ProviderStore(root / "providers.json")
+            pstore.upsert({
+                "id": "deepseek",
+                "name": "DeepSeek 官方",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-ds-tools-test-8888",
+                "models": ["deepseek-reasoner", "deepseek-chat"],
+            })
+            client = codex_client.CodexAppServerClient(sys.executable)
+            client.telemetry = codex_client.TelemetryStore(root / "telemetry.jsonl")
+            client._jobs_path = root / "jobs.json"
+            client._jobs.clear()
+            client._finished_jobs.clear()
+            client._job_events.clear()
+            client.providers = ProviderManager(store=pstore, telemetry=client.telemetry)
+
+            def make_sse(chunks: list[dict]):
+                lines = [f"data: {json.dumps(c)}\n".encode("utf-8") for c in chunks]
+                lines.append(b"data: [DONE]\n")
+                class Resp:
+                    def __iter__(self): return iter(lines)
+                    def __enter__(self): return self
+                    def __exit__(self, *args): return False
+                return Resp()
+
+            seen_requests: list[dict] = []
+
+            # 1) Read-only ask with explicit cwd executes read_file tool then answers
+            ask_round = 0
+            def fake_urlopen_ask(req, timeout=None, context=None):
+                nonlocal ask_round
+                payload = json.loads(req.data.decode("utf-8"))
+                seen_requests.append(payload)
+                ask_round += 1
+                if ask_round == 1:
+                    return make_sse([
+                        {"choices": [{"delta": {"reasoning_content": "Inspecting calc.py...", "tool_calls": [{"index": 0, "id": "tc_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"calc.py\"}"}}]}}]},
+                        {"usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18}},
+                    ])
+                return make_sse([
+                    {"choices": [{"delta": {"content": "calc.py subtracts instead of adding."}}]},
+                    {"usage": {"prompt_tokens": 25, "completion_tokens": 7, "total_tokens": 32}},
+                ])
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_urlopen_ask):
+                ask_res = client.ask(prompt="Check calc.py bug", model="deepseek/deepseek-reasoner", cwd=str(repo))
+            self.assertEqual(ask_res["sandbox"], "read-only")
+            self.assertEqual(ask_res["tool_calls_count"], 1)
+            self.assertEqual(ask_res["token_usage"]["total_tokens"], 50)
+            self.assertIn("tools", seen_requests[0])
+            self.assertEqual([t["function"]["name"] for t in seen_requests[0]["tools"]], ["list_dir", "read_file", "search_files"])
+            # DeepSeek thinking mode reasoning_content preserved on assistant tool_call turn
+            self.assertEqual(seen_requests[1]["messages"][-2]["reasoning_content"], "Inspecting calc.py...")
+
+            # 2) workspace-write run_task modifies file, runs command, and produces Git audit
+            seen_requests.clear()
+            task_round = 0
+            def fake_urlopen_task(req, timeout=None, context=None):
+                nonlocal task_round
+                payload = json.loads(req.data.decode("utf-8"))
+                seen_requests.append(payload)
+                task_round += 1
+                if task_round == 1:
+                    return make_sse([
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc_edit", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "calc.py", "old_text": "return a - b", "new_text": "return a + b"})}}]}}]},
+                        {"usage": {"prompt_tokens": 15, "completion_tokens": 12, "total_tokens": 27}},
+                    ])
+                if task_round == 2:
+                    return make_sse([
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc_cmd", "type": "function", "function": {"name": "run_command", "arguments": json.dumps({"command": f'"{sys.executable}" -B -c "import calc; assert calc.add(2, 3) == 5"'})}}]}}]},
+                        {"usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40}},
+                    ])
+                return make_sse([
+                    {"choices": [{"delta": {"content": "Fixed calc.add and verified assertion."}}]},
+                    {"usage": {"prompt_tokens": 45, "completion_tokens": 9, "total_tokens": 54}},
+                ])
+
+            milestones: list[tuple[str, str]] = []
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_urlopen_task):
+                task_res = client.run_task(
+                    prompt="Fix calc.add and test it",
+                    cwd=str(repo),
+                    model="deepseek/deepseek-chat",
+                    session_key="fix-calc",
+                    milestone_cb=lambda k, l: milestones.append((k, l)),
+                )
+            self.assertEqual(task_res["sandbox"], "workspace-write")
+            self.assertEqual(task_res["tool_calls_count"], 2)
+            self.assertEqual(task_res["token_usage"]["total_tokens"], 121)
+            self.assertIn("return a + b", target_file.read_text(encoding="utf-8"))
+            self.assertEqual(task_res["changed_files"], [{"path": "calc.py", "status": "M"}])
+            self.assertIn("calc.py", task_res["diff_stat"])
+            self.assertIn("fileChange", [m[0] for m in milestones])
+            self.assertIn("commandExecution", [m[0] for m in milestones])
+
+            # 3) HTTP 400 unsupported tools: read-only degrades gracefully, workspace-write raises clear error
+            def fake_400_tools(req, timeout=None, context=None):
+                payload = json.loads(req.data.decode("utf-8"))
+                if "tools" in payload:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 400, "Bad Request", {},
+                        io.BytesIO(b'{"error":{"message":"tools parameter is not supported by this model"}}'),
+                    )
+                return make_sse([{"choices": [{"delta": {"content": "Plain fallback answer."}}]}])
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_400_tools):
+                fallback_res = client.ask(prompt="Review architecture", model="deepseek/deepseek-chat", cwd=str(repo))
+                self.assertEqual(fallback_res["text"], "Plain fallback answer.")
+                with self.assertRaisesRegex(RuntimeError, "does not support OpenAI 'tools'"):
+                    client.run_task(prompt="Modify code", cwd=str(repo), model="deepseek/deepseek-chat")
+
+            client.shutdown()
+
+    def test_v320_non_sse_compaction_tool_mode_and_settings_gates(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore, _compact_tool_history
+        from codex_mcp.settings import SettingsStore
+
+        # 1) Old tool output compaction folds large older results while keeping recent ones intact
+        msgs = [{"role": "user", "content": "inspect"}]
+        for i in range(8):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}"}]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"R{i}-" + ("X" * 1000)})
+        compacted = _compact_tool_history(msgs, keep_recent_tool_msgs=6, max_old_chars=800)
+        tool_msgs = [m for m in compacted if m.get("role") == "tool"]
+        self.assertIn("compacted", tool_msgs[0]["content"])
+        self.assertIn("compacted", tool_msgs[1]["content"])
+        self.assertEqual(len(tool_msgs[2]["content"]), 1003)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "ws"
+            repo.mkdir()
+            (repo / "hello.txt").write_text("world\n", encoding="utf-8")
+
+            pstore = ProviderStore(root / "providers.json")
+            saved = pstore.upsert({
+                "id": "relayjson",
+                "name": "Relay JSON",
+                "base_url": "https://relay.example.com/v1",
+                "api_key": "sk-relay-json-1111",
+                "models": ["model-a"],
+                "tool_mode": "write_no_cmd",
+                "max_tool_rounds": 12,
+            })
+            self.assertEqual(saved["tool_mode"], "write_no_cmd")
+            self.assertEqual(saved["max_tool_rounds"], 12)
+
+            client = codex_client.CodexAppServerClient(sys.executable)
+            client.telemetry = codex_client.TelemetryStore(root / "telemetry.jsonl")
+            client.settings = SettingsStore(root / "settings.json")
+            client._jobs_path = root / "jobs.json"
+            client._jobs.clear()
+            client._finished_jobs.clear()
+            client._job_events.clear()
+            client.providers = ProviderManager(store=pstore, telemetry=client.telemetry)
+
+            # 2) Non-SSE application/json fallback handles tool_calls & verifies write_no_cmd omits run_command
+            json_round = 0
+            seen_tools: list[list[str]] = []
+
+            class FakeJsonResp:
+                def __init__(self, payload: dict):
+                    self.headers = {"Content-Type": "application/json; charset=utf-8"}
+                    self._raw = json.dumps(payload).encode("utf-8")
+                def read(self): return self._raw
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+
+            def fake_json_urlopen(req, timeout=None, context=None):
+                nonlocal json_round
+                body = json.loads(req.data.decode("utf-8"))
+                if "tools" in body:
+                    seen_tools.append([t["function"]["name"] for t in body["tools"]])
+                json_round += 1
+                if json_round == 1:
+                    return FakeJsonResp({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_json_1",
+                                    "type": "function",
+                                    "function": {"name": "write_file", "arguments": json.dumps({"path": "out.txt", "content": "created via json"})},
+                                }],
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+                    })
+                return FakeJsonResp({
+                    "choices": [{"message": {"role": "assistant", "content": "Created out.txt via non-SSE JSON response."}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28},
+                })
+
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_json_urlopen):
+                res = client.run_task(prompt="Create out.txt", cwd=str(repo), model="relayjson/model-a")
+            self.assertEqual(res["text"], "Created out.txt via non-SSE JSON response.")
+            self.assertEqual((repo / "out.txt").read_text(encoding="utf-8"), "created via json")
+            self.assertNotIn("run_command", seen_tools[0])
+            self.assertIn("delete_file", seen_tools[0])
+
+            # 3) Provider tool_mode read_only / disabled blocks workspace-write cleanly
+            pstore.upsert({"id": "relayjson", "name": "Relay JSON", "base_url": "https://relay.example.com/v1", "models": ["model-a"], "tool_mode": "read_only"})
+            with self.assertRaisesRegex(RuntimeError, "tool_mode='read_only'"):
+                client.run_task(prompt="edit", cwd=str(repo), model="relayjson/model-a")
+
+            pstore.upsert({"id": "relayjson", "name": "Relay JSON", "base_url": "https://relay.example.com/v1", "models": ["model-a"], "tool_mode": "auto"})
+            # 4) Global settings gate blocks workspace-write when disabled
+            client.settings.update({"allow_external_workspace_write": False})
+            with self.assertRaisesRegex(ValueError, "allow_external_workspace_write"):
+                client.run_task(prompt="edit", cwd=str(repo), model="relayjson/model-a")
+
+            client.shutdown()
 
 
 if __name__ == "__main__":

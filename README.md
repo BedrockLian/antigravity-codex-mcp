@@ -40,23 +40,23 @@
 
 ---
 
-## 本分支核心升级：全链路事件驱动改造 & 关键修复（基于最新上游 `main`）
+## 本分支核心升级：全链路事件驱动改造 & 关键修复（基于上游 `v3.2.0`）
 
-上游最新 `main` 已支持 120s/150s 软超时交接、任务执行边界加固、配额 SWR 缓存与三段式刷新动效。但若宿主每次仍受限于 180s MCP 超时，长任务在 120s 后依然会退回到 `codex_task_status` 循环轮询，且右侧面板/全局大盘每 2.5s–3s 都在空转刷新 `codex_get_telemetry`。本分支在完整保留上游全部新特性的前提下，从协议层、服务端、UI 与编排规范四层补齐**真正零轮询的事件驱动闭环**：
+上游最新 `main`（v3.2.0）已支持双引擎第三方/中转模型路由与 Agent Loop、120s/150s 软超时交接、任务执行边界加固、设置中心、配额 SWR 缓存与三段式刷新动效。但若宿主每次仍受限于 180s MCP 超时，长任务在 120s 后依然会退回到 `codex_task_status` 循环轮询，且右侧面板/全局大盘每 2.5s–3s 都在空转刷新 `codex_get_telemetry`。本分支在完整保留上游 v3.2.0 全部新特性的前提下，从协议层、服务端、UI 与编排规范四层补齐**真正零轮询的事件驱动闭环**：
 
 ### 修了什么？
 
 1. **AGY 原生后台事件唤醒（`CODEX_MCP_NATIVE_BACKGROUND=1`，零 Agent 轮询）**
    - 在 [examples/mcp_config.json](./examples/mcp_config.json) 中配置 `"timeoutSeconds": 3600`、`"env": {"CODEX_MCP_NATIVE_BACKGROUND": "1"}` 及 `"tools": {"codex_run_task": {"background": "always"}}`。
-   - 开启后，`codex_run_task` 不再在 120s 强行软交接返回 `running`，而是直接由 AGY 接管为原生后台任务并流式输出 `notifications/progress` 到任务日志，任务完成瞬间由 AGY 自动事件唤醒——**零轮询、零额外 LLM Turn**；同时未配置该环境变量的老宿主仍 100% 兼容上游默认的 120s 软交接机制。
+   - 开启后，`codex_run_task` 不再在 120s 强行软交接返回 `running`，而是直接由 AGY 接管为原生后台任务并流式输出 `notifications/progress` 到任务日志，任务完成瞬间由 AGY 自动事件唤醒——**零轮询、零额外 LLM Turn**（对官方 Codex 与第三方 Agent Loop 均适用）；同时未配置该环境变量的老宿主仍 100% 兼容上游默认的 120s 软交接机制。
 2. **标准 MCP 协作式取消联动（`notifications/cancelled`）**
    - `run_server.py` 与 `codex_mcp/client.py` 新增协作式 `CancellationToken` 并监听 MCP `notifications/cancelled`。
-   - 当用户在 AGY 中止后台任务（`manage_task(kill)`）或关闭面板时，服务端毫秒级唤醒阻塞等待、自动向 `codex app-server` 发 `turn/interrupt`，并按 MCP 规范静默结束不回脏包。
+   - 当用户在 AGY 中止后台任务（`manage_task(kill)`）或关闭面板时，服务端毫秒级唤醒阻塞等待、自动向 `codex app-server` 发 `turn/interrupt`（或中断第三方 SSE / 子进程树），并按 MCP 规范静默结束不回脏包。
 3. **Sidebar / Dashboard UI 事件长轮询（取代 2.5s / 3s 定时空转）**
-   - `TelemetryStore` 新增单调序列号 `seq` 与 `threading.Condition`；`codex_get_telemetry` 新增 `since_seq` / `wait_ms`，并分配独立 `mcp-telemetry` 线程池（不挤占任务等待槽位，EOF 时立即优雅唤醒退出）。
-   - `ui/src/sidebar.ts` 与 `ui/src/dashboard.ts` 在完整保留上游 SWR 配额缓存与三段式刷新动效的基础上，移除 `setInterval(2500/3000)`，改为 `since_seq + wait_ms=25000` 事件长轮询：状态变动毫秒级直达，空闲请求量压降约 **10 倍**。
-4. **Windows 子进程管道全面隔离（`discovery.py` + `git_audit.py`）**
-   - 在上游 `git_audit.py` 的 `stdin=subprocess.DEVNULL` 基础上，同步为 `codex_mcp/discovery.py` 的 PowerShell 查询补齐 `stdin=subprocess.DEVNULL`，并在 Windows 下统一加 `CREATE_NO_WINDOW` 与 `GIT_TERMINAL_PROMPT=0`，彻底杜绝静默 `stdin` 下的命名管道内核死锁与弹窗闪烁。
+   - `TelemetryStore` 新增单调序列号 `seq` 与 `threading.Condition`；`codex_get_telemetry` 新增 `since_seq` / `wait_ms` 长轮询，EOF 时立即优雅唤醒退出。
+   - `ui/src/sidebar.ts` 与 `ui/src/dashboard.ts` 在完整保留上游 v3.2.0 双引擎/设置中心/SWR 配额缓存与三段式刷新动效的基础上，移除 `setInterval(2500/3000)`，改为 `since_seq + wait_ms=25000` 事件长轮询：状态变动毫秒级直达，空闲请求量压降约 **10 倍**。
+4. **Windows 子进程管道全面隔离（`discovery.py` + `git_audit.py` + `agent_tools.py`）**
+   - 在 `git_audit.py`、`discovery.py` 与 `agent_tools.py` 统一补齐 `stdin=subprocess.DEVNULL`、Windows `CREATE_NO_WINDOW` 与 `GIT_TERMINAL_PROMPT=0`，彻底杜绝静默 `stdin` 下的命名管道内核死锁与弹窗闪烁。
 5. **收敛单源编排协议（移除冗余 `examples/rules/codex-orchestrator.md`）**
    - 删除原 `examples/rules/codex-orchestrator.md`（避免常驻 `always_on` 规则与全局 `GEMINI.md` / `SKILL.md` 多头冲突并消耗每轮固定 Token），统一以更新后的 [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) 作为唯一 Codex 执行协议。
 
@@ -65,14 +65,14 @@
 | 维度 | 上游默认（120s 软交接 + 轮询） | 本分支（原生事件驱动 + 兼容降级） |
 | :--- | :--- | :--- |
 | **Agent 等待长任务** | 超过 120s 软交接返回 `job_id`，需反复调 `codex_task_status`（烧上下文与安全审查） | `CODEX_MCP_NATIVE_BACKGROUND=1` + `background: "always"`：**0 轮询、0 中间 Turn、完成即唤醒** |
-| **任务中断响应** | 未处理 `notifications/cancelled`，需额外调 `codex_cancel_task` | AGY `manage_task(kill)` → `notifications/cancelled` → **毫秒级 `turn/interrupt`** |
+| **任务中断响应** | 未处理 `notifications/cancelled`，需额外调 `codex_cancel_task` | AGY `manage_task(kill)` → `notifications/cancelled` → **毫秒级 `turn/interrupt` / 进程树中止** |
 | **UI 面板刷新** | 每 2.5s / 3s 定时空转，平均延迟 ~1.5s | `since_seq + wait_ms` 事件长轮询：**变化毫秒级直达，空闲请求量降 ~10 倍** |
-| **Windows 静默管道安全** | 仅 `git_audit.py` 传 `stdin=DEVNULL`，`discovery.py` 仍继承管道 | `git_audit.py` + `discovery.py` 全面 `stdin=DEVNULL` + `CREATE_NO_WINDOW` |
+| **Windows 静默管道安全** | 仅 `git_audit.py` 传 `stdin=DEVNULL`，其余子进程可能继承管道或闪窗 | `git_audit.py` + `discovery.py` + `agent_tools.py` 全面 `stdin=DEVNULL` + `CREATE_NO_WINDOW` |
 | **规则与 Token 开销** | 额外常驻 `codex-orchestrator.md` 易与全局规则打架 | 移除冗余 Rule，按需加载单源 `codex-orchestration/SKILL.md` |
 
 ---
 
-## 界面预览（v2.2 Frosted Graphite · 7 态物理变形粒子球 + 线性图标微动效 + 官方 5h/周额度）
+## 界面预览（v3.2 双引擎架构 · 模型源路由 + DeepSeek 支持 + 7 态物理变形粒子球）
 
 右侧辅助面板与左侧全局视图**职责彻底分离**，聊天对话内零卡片干扰、同时精简模型返回载荷节省 Token；两套视图均自动跟随宿主深/浅主题（零首帧白闪），支持一键 **`EN / 中文`** 切换。
 
@@ -99,6 +99,28 @@
 ### 4. 左侧全局大盘 — 深色主题（Dark）
 
 ![Codex Monitor Dark](./docs/images/dashboard-dark.png)
+
+### 5. 模型源（Providers）与 DeepSeek / 第三方中转支持（v3.0–v3.2）
+
+支持在不改写 `~/.codex/config.toml`、完全不干扰官方 Codex 通道的前提下，通过独立双引擎扩展**第三方 OpenAI 兼容 API（内置 DeepSeek 官方预设 + 任意中转站）**，现已支持**只读代码分析（`codex_ask` + `cwd`）与工作区读写编码（`codex_run_task` / `codex_start_task`）**：
+
+- **零外部依赖标准库客户端 + 本地 Tool-Calling Agent 循环（`codex_mcp/providers.py`、`codex_mcp/agent_tools.py`）**：原生支持 `/v1/chat/completions` SSE 流式与非流式 JSON 兼容响应、DeepSeek `reasoning_content` 跨轮思考链保留、历史工具输出自动折叠，以及工作区隔离工具集（只读 `list_dir` / `read_file` / `search_files` 与读写 `write_file` / `edit_file` / `delete_file` / 可中断 `run_command`），并严格保护 `.git/` 目录、拦截高危命令与接入 Git 变更审计。
+- **密钥隔离与细粒度权限控制**：配置独立保存于本机 `~/.gemini/config/codex-mcp-providers.json`（支持 `env:VAR_NAME` 环境变量引用与脱敏返回，**主大模型永不接触明文 Key**）；可在前端弹窗单独配置每个模型源的工具权限 `tool_mode`（`读写+命令` / `仅读写` / `仅只读` / `纯文本`）与最大轮次 `max_tool_rounds`，并在「系统与线程」开关中心提供全局工作区写入与命令执行总开关。
+- **全链路统一监控与会话分类管理**：所有第三方/中转调用与官方 Codex 一样进入 `TelemetryStore`，记录工具调用次数并联动 7 态粒子球；「调用历史」支持**按项目筛选**与**按会话（`thread_id`）分组折叠**；MCP 默认以临时会话（`ephemeral: true`）运行并支持 `session_key` 自动复用线程，不再向 Codex 客户端「最近」列表刷屏。
+
+![Codex Monitor Providers](./docs/images/dashboard-providers.png)
+
+### 6. Antigravity 实景使用效果（Real-World Usage）
+
+在 Google Antigravity Orchestrator 真实编排多阶段开发任务时，右侧 `Codex Status` 边栏与主监控视图 `Codex Monitor` 的联动实拍：
+
+- **Antigravity + 右侧 `Codex Status` 实时编排分屏**：主对话保持干净进度编排，右侧边栏紧凑展示 7 态粒子球、引擎/模型标签、会话标签（`#session_key`）与步骤时间线：
+
+![Real Usage Sidebar](./docs/images/real-usage-sidebar.jpg)
+
+- **`Codex Monitor` 全局监控实时运行态**：实时刷新任务进度、步骤明细、OpenAI 官方 5 小时/周额度与 7 天消耗趋势：
+
+![Real Usage Monitor](./docs/images/real-usage-monitor.jpg)
 
 **核心功能说明**：
 - **7 态形态变换粒子球（36px 侧栏 / 40px 大盘）**：联动 Codex 事件流自动平滑变形——`idle`（慢旋星轨呼吸环）⇄ `connecting`（声呐脉冲）⇄ `thinking`（3D 神经星网+突触闪光）⇄ `coding`（双轨粒子流）⇄ `executing`（高频动能核心）⇄ `completed`（弹性舒张收敛为虚线点环+描边 `✓`）⇄ `failed`（阻尼微震红环+`×`），后台不可见时自动休眠 0% CPU。
@@ -176,6 +198,8 @@ git clone https://github.com/poliucode/antigravity-codex-mcp.git
         "codex_clear_telemetry": { "approval_mode": "approve" },
         "codex_app_health": { "approval_mode": "approve" },
         "codex_app_quota": { "approval_mode": "approve" },
+        "codex_app_providers": { "approval_mode": "approve" },
+        "codex_app_settings": { "approval_mode": "approve" },
         "codex_app_models": { "approval_mode": "approve" },
         "codex_app_threads": { "approval_mode": "approve" }
       }
@@ -204,19 +228,21 @@ python run_server.py --doctor
 
 | 名称 | 类型 | 可见性 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `codex_list_models` | 只读查询 | Model | 列出本机官方 Codex 可用模型、推理等级与默认配置 |
-| `codex_ask` | 只读问答 | Model | 只读技术咨询、架构二审、根因分析与代码评审（聊天内零卡片干扰） |
-| `codex_run_task` | 原生后台任务 | Model | **主力委派入口**：配合 `background: "always"` + `CODEX_MCP_NATIVE_BACKGROUND=1` 走 AGY 事件驱动唤醒，实时推送 `notifications/progress`，支持 `manage_task(kill)` 联动中断，返回 `changed_files` 与 `diff_stat` |
+| `codex_list_models` | 只读查询 | Model | 列出本机官方 Codex 可用模型及已启用的第三方/中转模型（`<provider_id>/<model_id>`） |
+| `codex_ask` | 只读问答 | Model | 只读技术咨询、架构二审、根因分析与代码评审（聊天内零卡片干扰），支持自动路由至 DeepSeek 等已启用模型源 |
+| `codex_run_task` | 原生后台任务 | Model | **主力委派入口**：配合 `background: "always"` + `CODEX_MCP_NATIVE_BACKGROUND=1` 走 AGY 事件驱动唤醒，支持官方 Codex 及第三方 Agent Loop，实时推送 `notifications/progress` 与 `manage_task(kill)` 联动中断，返回 `changed_files` 与 `diff_stat` |
 | `codex_start_task` | 兼容异步任务 | Model | 传统 `job_id` 异步启动入口（仅在不支持原生 MCP 后台任务的旧宿主中降级使用） |
 | `codex_task_status` | 兼容状态查询 | Model | 仅配合 `codex_start_task` 或软超时交接使用的降级状态查询（支持 `wait_sec`） |
 | `codex_cancel_task` | 任务控制 | Model + App | 中断运行中的异步任务 |
-| `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`、关闭或重置 `app-server` 进程 |
+| `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`（按项目分组）、关闭单个线程或整项目线程（`close_project`），或重置 `app-server` |
 | `codex_open_monitor` | Dashboard | Model + 左侧全局 | 打开完整全局 **Codex Monitor**（5h/周官方额度、KPI、7 天趋势、历史、线程管控） |
 | `codex_open_status` | Sidebar | Model + 右侧面板 | 在右侧辅助面板打开极简 **Codex Status**（仅展示当前任务执行进度与 7 态变形粒子球） |
 | `codex_get_telemetry` | 事件长轮询 | App-only | 供面板通过 `since_seq` + `wait_ms` 事件驱动拉取实时调用、趋势、统计与历史（零主模型 Token） |
 | `codex_clear_telemetry` | 数据清理 | App-only | 清空本地持久化遥测记录 |
 | `codex_app_health` | 健康诊断 | App-only | 供面板展示官方协议直连状态、认证模式、二进制路径与 UI 产物健康度 |
 | `codex_app_quota` | 官方额度 | App-only | 通过官方 `account/rateLimits/read` 读取 5 小时额度与周额度（60s 缓存，零主模型 Token） |
+| `codex_app_providers` | 模型源管控 | App-only | 供「模型源」面板增删改查、启用开关、连通性测试及拉取中转可用模型列表（API Key 自动脱敏且对主模型不可见） |
+| `codex_app_settings` | 功能开关 | App-only | 供「系统与线程」面板读写通用可扩展开关配置（如额度显示开关、DeepSeek 余额显示、首屏实时刷新、默认临时会话等） |
 | `codex_app_models` | 模型列表 | App-only | 供「系统与线程」面板读取本机 Codex 模型矩阵 |
 | `codex_app_threads` | 线程管控 | App-only | 供「系统与线程」面板列出、关闭或重置 `app-server` 线程 |
 
@@ -230,7 +256,10 @@ python run_server.py --doctor
 | :--- | :--- | :--- |
 | `CODEX_BIN` | 自动探测 | 显式指定官方 `codex.exe`（或 `codex`）可执行文件路径 |
 | `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时使用官方 `OPENAI_API_KEY` / `CODEX_API_KEY` 按量计费 |
+| `CODEX_PERSIST_THREADS` | 未开启 | 默认采用 `ephemeral: true` 临时会话避免污染 Codex 客户端历史；设为 `1` 可切回持久化线程 |
 | `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义本机遥测历史文件路径 |
+| `CODEX_PROVIDERS_FILE` | `~/.gemini/config/codex-mcp-providers.json` | 自定义第三方模型源配置文件路径 |
+| `CODEX_SETTINGS_FILE` | `~/.gemini/config/codex-mcp-settings.json` | 自定义通用功能开关配置文件路径 |
 | `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 全局覆盖默认空闲无响应超时（秒）；Codex 持续输出推理或工具事件时会自动续期，不误杀长思考任务 |
 | `CODEX_MCP_SYNC_WAIT_SEC` | `120` | 未开启原生后台且未传 `sync_wait_sec` 时的软交接等待秒数，范围 0–150 |
 | `CODEX_MCP_NATIVE_BACKGROUND` | 未开启 | 设为 `1` / `true` 时关闭 120s/150s 软超时交接，配合 AGY `timeoutSeconds: 3600` 与 `background: "always"` 实现真正零轮询事件唤醒 |

@@ -121,7 +121,13 @@ class TaskSafetyTests(unittest.TestCase):
         with patch.object(self.client, 'ensure_started'), patch.object(self.client, '_request', side_effect=request):
             job = self.client.start_task(prompt='test', cwd=self.tmp)
             self.assertEqual(self.wait_done(job['job_id'])['status'], 'cancelled')
-        record = self.client.telemetry.get_snapshot()['history'][0]
+        deadline = time.monotonic() + 2.0
+        history = self.client.telemetry.get_snapshot()['history']
+        while not history and time.monotonic() < deadline:
+            time.sleep(0.01)
+            history = self.client.telemetry.get_snapshot()['history']
+        self.assertTrue(history, 'telemetry history did not flush in time')
+        record = history[0]
         self.assertEqual(record['status'], 'cancelled')
 
     def test_completed_job_survives_restart_and_supports_long_poll(self):
