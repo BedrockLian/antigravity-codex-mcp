@@ -19,7 +19,6 @@ description: Delegate coding, read-only independent analysis and review to local
 - 只读任务允许并行，但需要独立审查或比较方案时保持目标基线稳定；如果基线变化，标明审查范围失效并重新核实。不得用旧快照审新代码。
 
 ## 3. 工单模板（短任务可压缩，关键项不省略）
-- **模型路由与严禁盲猜**：必须使用 `codex_list_models` 返回列表中的真实 `id`（默认遵循上文第 1 节模型与计费约束）。若明确启用并获授权使用第三方/中转模型源（`<provider_id>/<model_id>`，如 `deepseek/deepseek-reasoner`），传入 `cwd` 即可在 `codex_ask` 中只读检索工作区，或在支持 OpenAI `tools` 时用于 `codex_run_task` / `codex_start_task`（同样受 `ext-*` `thread_id` 与 Git 审计约束）。
 
 ```text
 目标/非目标：唯一可验收行为，不扩范围。
@@ -46,6 +45,5 @@ description: Delegate coding, read-only independent analysis and review to local
 - Neon 每单实际对照基线检查完整差异（含暂存、未跟踪文件和 HEAD 变化），并对比工具 changed_files/diff_stat。统计不是完整操作日志；不得把原有脏改动当作本次修改。发现越界、异常删除或用户同期编辑，停止推进，说明冲突，不擅自回滚用户改动。
 - 独立运行本单目标检查及相关回归，读取真实退出码和结果。全量构建、浏览器及最终回归由 Neon 按 GEMINI.md 分级完成。失败先区分实现缺陷、环境问题和契约错误，不能以禁用测试、修改验收标准或扩大权限消除报错。
 - 只读审查回执按「阻塞/建议/待核实」分类。每项阻塞附真实路径和符号/行号、触发条件、可达调用链、预期/实际差异、影响及复现或充分静态证据。无证据或低影响不阻塞，允许无发现。Neon 独立验证，不机械采纳。
-- 会话复用与降噪：MCP 默认启用临时会话（`ephemeral: true`），避免污染 Codex 客户端历史（如需持久化可设 `CODEX_PERSIST_THREADS=1`）。同一工单的定向返工或连续分段分析优先复用 `thread_id` 或传入一致的 `session_key`；完成后可按需调用 `codex_manage_threads(action="close_project", project="<项目名>")` 释放该项目全部活跃线程。
 - 同一实现工单最多两轮定向返工；小且确定的缺陷可由 Neon 在确认任务停止后接管。两轮未收敛则 Planner 重查前提/拆分/重新规划或报告阻塞。审查轮次遵循 GEMINI.md，真实阻塞未解除不放行。每单验收后在批准总览范围内自动推进，无需逐单再请示。
-- 用户回执只报告实际来源/模型/档位、任务结果、关键检查、未验证事项与风险；多个模型或档位按阶段简明区分。遥测与监控仅用于调度和诊断，不复制敏感内容；改变遥测或权限设置需授权。
+- 用户回执只报告实际档位、任务结果、关键检查、未验证事项与风险；多个档位按阶段简明区分。遥测与监控仅用于调度和诊断，不复制敏感内容；改变遥测或权限设置需授权。
