@@ -166,8 +166,12 @@ def ipc_lock(
     path.parent.mkdir(parents=True, exist_ok=True)
     # Open R/W without append-only semantics so byte 0 can be locked while bytes 1..EOF
     # remain usable as an inline fail-closed taint fallback if new files cannot be created.
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
-    file = os.fdopen(fd, "r+b", buffering=0)
+    file = open(
+        str(path),
+        "r+b",
+        buffering=0,
+        opener=lambda p, _flags: os.open(p, os.O_RDWR | os.O_CREAT, 0o600),
+    )
     locked = False
     handle = IpcLockHandle(path, file)
     try:
