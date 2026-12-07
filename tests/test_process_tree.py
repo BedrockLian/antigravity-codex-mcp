@@ -70,6 +70,9 @@ def _fake_orphan_app_server() -> None:
 
             if prompt_text == "WAIT_READONLY":
                 active_turns[tid] = {"turn_id": turn_id}
+            elif prompt_text == "QUICK_READONLY":
+                emit({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": {"type": "agentMessage", "phase": "final_answer", "text": "RO_OK"}}})
+                emit({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
             elif prompt_text == "QUICK_WRITE":
                 (marker_dir / "after_cancel.txt").write_text(f"PID={os.getpid()}", encoding="utf-8")
                 emit({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": {"type": "agentMessage", "phase": "final_answer", "text": f"WROTE:{os.getpid()}"}}})
@@ -196,6 +199,76 @@ class TestWindowsProcessTreeIsolation(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "without an isolated Job Object"):
                     client.run_task(prompt="QUICK_WRITE", cwd=str(repo), sandbox="workspace-write", sync_wait_sec=5)
                 self.assertFalse((Path(tmp) / "after_cancel.txt").exists())
+
+                # On the same degraded instance, read-only calls still succeed.
+                ro = client.run_task(prompt="QUICK_READONLY", cwd=str(repo), sandbox="read-only", sync_wait_sec=5)
+                self.assertEqual(ro["text"], "RO_OK")
+
+    def test_spawn_in_job_closes_job_handle_when_popen_fails(self) -> None:
+        created_jobs: list[WindowsProcessJob] = []
+        real_job_cls = WindowsProcessJob
+
+        class TrackingJob(real_job_cls):
+            def __init__(self) -> None:
+                super().__init__()
+                created_jobs.append(self)
+
+        def failing_popen(*args, **kwargs):
+            raise FileNotFoundError("missing executable")
+
+        with mock.patch("codex_mcp.process_tree.WindowsProcessJob", TrackingJob):
+            with self.assertRaises(FileNotFoundError):
+                spawn_in_job(["nonexistent.exe"], popen_fn=failing_popen)
+
+        self.assertEqual(len(created_jobs), 1)
+        self.assertFalse(created_jobs[0].is_open)
+
+    def test_unconfirmed_tree_shutdown_taints_workspace_for_subsequent_writes(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            marker_dir = Path(tmp) / "markers"
+            marker_dir.mkdir()
+            popen = subprocess.Popen
+
+            def patched_popen(args, *rest, **kwargs):
+                if len(args) >= 3 and args[1:3] == ["app-server", "--stdio"]:
+                    args = [sys.executable, "-u", __file__, "--fake-app-server"]
+                return popen(args, *rest, **kwargs)
+
+            env_patch = {
+                "FAKE_MARKER_DIR": str(marker_dir),
+                "FAKE_DELAY_SEC": "2.0",
+                "CODEX_MCP_LOCK_DIR": str(Path(tmp) / "locks"),
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch),
+                mock.patch("codex_mcp.client.subprocess.Popen", side_effect=patched_popen),
+            ):
+                client = CodexAppServerClient(codex_exe=sys.executable)
+                client._jobs_path = Path(tmp) / "jobs.json"
+                client.telemetry = TelemetryStore(Path(tmp) / "telemetry.jsonl")
+                self.addCleanup(client.shutdown)
+
+                job_a = client.start_task(prompt="SPAWN_DELAYED_WRITER", cwd=str(repo), sandbox="workspace-write")
+                started_file = marker_dir / "started.txt"
+                deadline = time.monotonic() + 8.0
+                while not started_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(started_file.exists())
+
+                real_job = client._proc_job
+                assert real_job is not None
+                with mock.patch.object(real_job, "terminate_and_wait", side_effect=TimeoutError("simulated stuck child")):
+                    client.cancel_task(job_a["job_id"])
+                    final_a = client.task_status(job_a["job_id"], wait_sec=10)
+                    self.assertEqual(final_a["status"], "failed")
+                    self.assertIn("Could not verify Codex process-tree shutdown", final_a["error"] or "")
+
+                # Subsequent workspace-write on the same worktree fails fast while tainted.
+                with self.assertRaisesRegex(RuntimeError, "Workspace write is blocked after unconfirmed process-tree shutdown"):
+                    client.run_task(prompt="QUICK_WRITE", cwd=str(repo), sandbox="workspace-write", sync_wait_sec=5)
+                self.assertFalse((marker_dir / "after_cancel.txt").exists())
 
     def test_interrupted_write_kills_descendant_interrupts_sibling_and_restarts_cleanly(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

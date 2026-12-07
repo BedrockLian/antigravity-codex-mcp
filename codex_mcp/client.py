@@ -141,6 +141,7 @@ class CodexAppServerClient:
         self._job_slots = threading.BoundedSemaphore(16)
         self._stopping = threading.Event()
         self._workspace_locks: dict[str, tuple[threading.Lock, int]] = {}
+        self._tainted_workspaces: dict[str, str] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_events: dict[str, threading.Event] = {}
         self._finished_jobs: deque[str] = deque()
@@ -663,6 +664,12 @@ class CodexAppServerClient:
             return
         key = canonical_workspace_root(cwd)
         with self._state_lock:
+            taint_reason = self._tainted_workspaces.get(key)
+            if taint_reason:
+                raise RuntimeError(
+                    f"Workspace write is blocked after unconfirmed process-tree shutdown ({key}): {taint_reason}. "
+                    "Inspect the workspace for surviving processes and restart the MCP service before retrying."
+                )
             lock, users = self._workspace_locks.get(key, (threading.Lock(), 0))
             self._workspace_locks[key] = (lock, users + 1)
         deadline = time.monotonic() + timeout_sec
@@ -966,17 +973,18 @@ class CodexAppServerClient:
                     if write_may_be_running and status not in {"completed", "interrupted", "failed"}:
                         raise RuntimeError(f"Codex reported an unknown terminal turn status: {status}")
                     write_may_be_running = False
+                    if os.name == "nt" and writing_proc is not None and (
+                        timeout_error is not None
+                        or status == "interrupted"
+                        or stop_deadline is not None
+                        or (cancel_check is not None and cancel_check())
+                    ):
+                        write_needs_tree_cleanup = True
                     if timeout_error is not None:
-                        if os.name == "nt" and writing_proc is not None:
-                            write_needs_tree_cleanup = True
                         raise timeout_error
                     if status == "interrupted":
-                        if os.name == "nt" and writing_proc is not None:
-                            write_needs_tree_cleanup = True
                         raise _JobCancelledError("Codex turn was interrupted.")
                     if status != "completed":
-                        if os.name == "nt" and writing_proc is not None and cancel_check is not None and cancel_check():
-                            write_needs_tree_cleanup = True
                         err = turn.get("error") or status
                         raise RuntimeError(f"Codex turn did not complete cleanly: {err}")
 
@@ -1013,7 +1021,12 @@ class CodexAppServerClient:
                                 writing_proc.pid,
                                 write_needs_tree_cleanup,
                             )
-                            self._terminate_proc_locked()
+                            try:
+                                self._terminate_proc_locked()
+                            except RuntimeError as exc:
+                                with self._state_lock:
+                                    self._tainted_workspaces[canonical_workspace_root(cwd)] = str(exc)
+                                raise
             finally:
                 with self._state_lock:
                     if self._thread_queues.get(tid) is event_queue:
