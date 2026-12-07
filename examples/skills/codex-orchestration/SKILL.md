@@ -10,12 +10,12 @@ description: Delegate coding, read-only independent analysis and review to local
 ## 1. 模型、档位与调用
 - 首次委派或配置不确定时调用 `codex_list_models`，读取实际 ID、支持的 reasoning_effort；只选择 GPT-6.2 Sol 的实际 ID，显式指定模型，避免默认配置漂移。不擅自改用 Astra/其他模型或切换 API Key 计费。若 Sol 不可用，Neon 接管或说明阻塞，不悄悄替换。
 - `medium`：边界明确的常规实现、单测、中小重构；`high`：默认成块工程实现、独立方案、一般代码审查；`xhigh`：复杂算法、疑难根因、高风险审查（资金/鉴权/数据迁移/不可逆写入/并发一致性/外部动作/发布）或 High 有证据地无法收敛；`max`：仅实际支持且有明确收益理由时使用。`low` 仅机械工作，通常 Neon 自做更省。档位不可用时不猜，选合适的可用档位并说明。
-- 短只读（预计 1 分钟内）用 `codex_ask`（同步直返）；所有编码写入，以及 High 及以上或长耗时的深度分析与独立审查，统一优先用 `codex_run_task`（编码显式 `sandbox="workspace-write"`，只读分析与审查显式 `sandbox="read-only"`），走 AGY 原生后台任务与事件驱动唤醒（配合 `mcp_config.json` 的 `timeoutSeconds: 3600`、`background: "always"` 与 `CODEX_MCP_NATIVE_BACKGROUND=1`）。仅在不支持原生 MCP 后台任务的宿主或降级场景，才回退使用 `codex_start_task` + `codex_task_status`。所有参数以当前工具 schema 为准，不传未经核实的字段。禁止完全访问、绕过审批、越权或秘密外传。
+- 短只读（预计 1 分钟内）用 `codex_ask`（同步直返）；所有编码写入，以及 High 及以上或长耗时的深度分析与独立审查，统一优先用 `codex_run_task`（编码显式 `sandbox="workspace-write"`，只读分析与审查显式 `sandbox="read-only"`），走 AGY 原生后台任务与事件驱动唤醒（配合 `mcp_config.json` 的 `timeoutSeconds: 3600`、`background: "always"` 与 `CODEX_MCP_NATIVE_BACKGROUND=auto` 或 `1`；其中 `auto` 仅在已验证支持原生后台的宿主且请求带有合法 `progressToken` 含整数 `0` 时启用原生后台，否则自动回退 120s 软交接）。仅在不支持原生 MCP 后台任务的宿主或降级场景，才回退使用 `codex_start_task` + `codex_task_status`。所有参数以当前工具 schema 为准，不传未经核实的字段。禁止完全访问、绕过审批、越权或秘密外传。
 - 记录实际返回的 model、reasoning_effort、sandbox、thread_id，以及原生后台 `taskId`（或降级模式 `job_id`）；计划档位不是实际档位。若返回模型或权限不符合约束，停止继续派单、核实任务；运行中的越权任务按取消流程处理。汇报注明实际模型和档位，线程/任务 ID 在 Handoff 或排错中保留，不必每句面向用户的进度都重复。
 
 ## 2. 派单前：基线与互斥
 - 核对 cwd、Git 根、HEAD、暂存/未暂存差异、未跟踪文件及用户原有改动。记录足以区分本次新增差异的基线（已有脏改动不能只记 HEAD）；无 Git 用实际文件清单/必要快照。不得 stash/reset/clean/提交来制造干净工作区。
-- 在 Codex 写任务启动前至确认停止期间，同一工作区只允许它写。Neon 可做不写入的独立调查，不得编辑任何工作区文件、格式化、装依赖、执行写缓存/生成物的命令或启动会写入的服务。不并行派同一工作区的写任务。白名单是任务约束，不是逐文件权限隔离；MCP 内部串行不约束其他编辑器/进程。独立 worktree 并行须获授权且实际隔离共享资源及生成物。
+- 在 Codex 写任务启动前至确认停止期间，同一工作树（Git worktree）只允许唯一一个写入方。Neon 可做不写入的独立调查，不得编辑任何工作区文件、格式化、装依赖、执行写缓存/生成物的命令或启动会写入的服务。不并行派同一工作区的写任务。白名单是任务约束，不是逐文件权限隔离；MCP 跨进程工作区锁仅覆盖获取同一把 Codex MCP 锁的调用方，**不**约束绕过 Codex MCP 直接写盘的外部编辑器、终端或 Orca worker。独立 worktree 并行须获授权且实际隔离共享资源及生成物。
 - 只读任务允许并行，但需要独立审查或比较方案时保持目标基线稳定；如果基线变化，标明审查范围失效并重新核实。不得用旧快照审新代码。
 
 ## 3. 工单模板（短任务可压缩，关键项不省略）
@@ -47,3 +47,9 @@ description: Delegate coding, read-only independent analysis and review to local
 - 只读审查回执按「阻塞/建议/待核实」分类。每项阻塞附真实路径和符号/行号、触发条件、可达调用链、预期/实际差异、影响及复现或充分静态证据。无证据或低影响不阻塞，允许无发现。Neon 独立验证，不机械采纳。
 - 同一实现工单最多两轮定向返工；小且确定的缺陷可由 Neon 在确认任务停止后接管。两轮未收敛则 Planner 重查前提/拆分/重新规划或报告阻塞。审查轮次遵循 GEMINI.md，真实阻塞未解除不放行。每单验收后在批准总览范围内自动推进，无需逐单再请示。
 - 用户回执只报告实际档位、任务结果、关键检查、未验证事项与风险；多个档位按阶段简明区分。遥测与监控仅用于调度和诊断，不复制敏感内容；改变遥测或权限设置需授权。
+
+## 6. Orca / CLI 无头宿主与双通道边界
+- **路由分工**：短只读第二意见（`codex_ask`）或已隔离 worktree 内的短任务走 Codex MCP（已实测 Orca 下经 `call_mcp_tool` 调用 `codex_run_task` 支持原生后台、`notifications/progress` 实时日志与 `manage_task(kill)` -> `notifications/cancelled` 中断联动）；需要新建独立 worktree、长耗时多步开发、PR/Item 跨会话追踪或 Bot 协作的任务，走 Orca 原生 worker / Bot 编排通道。
+- **严禁同仓双通道混写**：同一 Git worktree 严禁同时混用 Codex MCP `workspace-write` 与 Orca worker / Bot 写入；交接同一工作树写入权前须确认前序任务已实际停工、给出 HEAD 与测试基线。
+- **无头模式与诊断**：`CODEX_MCP_HEADLESS=auto|1|0` 在已验证 CLI/Orca 宿主中隐藏桌面入口（`codex_open_monitor`、`codex_open_status`）与纯 app 工具，保留核心 7 个任务工具 + `codex_app_health`，并清空 `resources/list`（`tools/call` 保持向后兼容）。环境排错先调用 `codex_app_health` 核查 `host_runtime` 模式与命中原因、锁目录可写状态、`codex_exe` 来源与版本。
+- **写入路径护栏**：`workspace-write` 解析相对路径、大小写与 junction 后，默认拦截文件系统根、用户家目录根与 Orca bot home（`~/.orca/bots/...` 及含 `bot.json` + `SOUL.md` 的目录，含其子目录）；普通非 Git 临时目录保持兼容，如需收紧为仅 Git 仓库可写，可启用 `CODEX_MCP_REQUIRE_GIT_WRITE=1` 或设置 `require_git_for_write`。`read-only` 任务不受写护栏拦截。

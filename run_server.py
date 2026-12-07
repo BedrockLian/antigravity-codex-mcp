@@ -19,6 +19,12 @@ from codex_mcp.client import (
     _resolve_sync_wait,
     _validate_wait,
 )
+from codex_mcp.runtime import (
+    HEADLESS_TOOL_NAMES,
+    is_valid_progress_token,
+    resolve_headless_mode,
+    should_use_native_background,
+)
 from codex_mcp.telemetry import CancellationToken
 
 
@@ -556,11 +562,39 @@ def _optional_int(args: dict[str, Any], key: str, *, minimum: int, maximum: int,
     return raw
 
 
+def _extract_progress_token(message: dict[str, Any]) -> Any:
+    params = message.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    return meta.get("progressToken") if isinstance(meta, dict) else None
+
+
+def _get_client_info(client: Any) -> dict[str, Any] | None:
+    getter = getattr(client, "get_client_info", None)
+    if callable(getter):
+        info = getter()
+        if isinstance(info, dict):
+            return info
+    return None
+
+
+def _visible_tools(client: Any) -> list[dict[str, Any]]:
+    headless, _ = resolve_headless_mode(_get_client_info(client))
+    if not headless:
+        return TOOLS
+    return [tool for tool in TOOLS if tool["name"] in HEADLESS_TOOL_NAMES]
+
+
+def _visible_resources(client: Any) -> list[dict[str, Any]]:
+    headless, _ = resolve_headless_mode(_get_client_info(client))
+    return [] if headless else RESOURCES
+
+
 def _call_tool(
     client: CodexAppServerClient, name: str, args: dict[str, Any], *,
     received_at: float | None = None, can_wait: bool = True,
     progress_hook: Callable[[str], None] | None = None,
     cancel_token: CancellationToken | None = None,
+    progress_token: Any = None,
 ) -> dict[str, Any]:
     def wait_budget(requested: float | None) -> tuple[float | None, float | None]:
         if not can_wait:
@@ -573,11 +607,16 @@ def _call_tool(
 
     if name in {"codex_list_models", "codex_app_models"}:
         return client.list_models()
+    native_bg = False
     if name in {"codex_ask", "codex_run_task"}:
         if "sync_wait_sec" in args:
             requested: float | None = _validate_wait(args["sync_wait_sec"], "sync_wait_sec")
-        elif name == "codex_run_task" and _is_native_background_enabled():
-            requested = None
+        elif name == "codex_run_task":
+            native_bg, _ = should_use_native_background(
+                client_info=_get_client_info(client),
+                progress_token=progress_token,
+            )
+            requested = None if native_bg else _resolve_sync_wait(None)
         else:
             requested = _resolve_sync_wait(None)
         sync_wait_sec, deadline = wait_budget(requested)
@@ -596,20 +635,23 @@ def _call_tool(
             cancel_token=cancel_token,
         )
     if name == "codex_run_task":
-        return client.run_task(
-            prompt=_require_str(args, "prompt"),
-            cwd=_require_str(args, "cwd"),
-            model=args.get("model"),
-            reasoning_effort=args.get("reasoning_effort"),
-            sandbox=args.get("sandbox", "workspace-write"),
-            thread_id=args.get("thread_id"),
-            session_key=args.get("session_key"),
-            timeout_sec=_optional_timeout(args, 3600),
-            sync_wait_sec=sync_wait_sec,
-            deadline=deadline,
-            progress_hook=progress_hook,
-            cancel_token=cancel_token,
-        )
+        run_kwargs: dict[str, Any] = {
+            "prompt": _require_str(args, "prompt"),
+            "cwd": _require_str(args, "cwd"),
+            "model": args.get("model"),
+            "reasoning_effort": args.get("reasoning_effort"),
+            "sandbox": args.get("sandbox", "workspace-write"),
+            "thread_id": args.get("thread_id"),
+            "session_key": args.get("session_key"),
+            "timeout_sec": _optional_timeout(args, 3600),
+            "sync_wait_sec": sync_wait_sec,
+            "deadline": deadline,
+            "progress_hook": progress_hook,
+            "cancel_token": cancel_token,
+        }
+        if native_bg and sync_wait_sec is None:
+            run_kwargs["native_background"] = True
+        return client.run_task(**run_kwargs)
     if name == "codex_start_task":
         return client.start_task(
             prompt=_require_str(args, "prompt"),
@@ -685,6 +727,10 @@ def handle_message(
     params = message.get("params") or {}
 
     if method == "initialize":
+        client_info = params.get("clientInfo")
+        setter = getattr(client, "set_client_info", None)
+        if callable(setter) and isinstance(client_info, dict):
+            setter(client_info)
         return {
             "protocolVersion": params.get("protocolVersion", "2025-03-26"),
             "capabilities": {"tools": {}, "resources": {}},
@@ -693,9 +739,9 @@ def handle_message(
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": TOOLS}
+        return {"tools": _visible_tools(client)}
     if method == "resources/list":
-        return {"resources": RESOURCES}
+        return {"resources": _visible_resources(client)}
     if method == "resources/read":
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri:
@@ -720,6 +766,7 @@ def handle_message(
             data = _call_tool(
                 client, name, args, received_at=received_at, can_wait=can_wait,
                 progress_hook=progress_hook, cancel_token=cancel_token,
+                progress_token=_extract_progress_token(message),
             )
             return {
                 "content": [{"type": "text", "text": _format_tool_output(name, data)}],
@@ -739,9 +786,7 @@ def _dispatch_request(
     is_tool_call = message.get("method") == "tools/call"
     cancel_token = _register_inflight(req_id) if is_tool_call else None
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}
-    params = message.get("params")
-    meta = params.get("_meta") if isinstance(params, dict) else None
-    token = meta.get("progressToken") if isinstance(meta, dict) else None
+    token = _extract_progress_token(message)
     progress_lock = threading.Lock()
     stopped = False
     last_sent = float("-inf")
@@ -762,7 +807,7 @@ def _dispatch_request(
             })
 
     try:
-        hook = notify if isinstance(token, (int, str)) and not isinstance(token, bool) else None
+        hook = notify if is_valid_progress_token(token) else None
         reply["result"] = handle_message(
             client, message, received_at=received_at, can_wait=can_wait,
             progress_hook=hook, cancel_token=cancel_token,
@@ -844,7 +889,12 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             control_pool.submit(_dispatch_request, client, message, received_at=received_at, can_wait=False)
                         continue
-                    native_bg = name == "codex_run_task" and "sync_wait_sec" not in args and _is_native_background_enabled()
+                    native_bg = False
+                    if name == "codex_run_task" and "sync_wait_sec" not in args:
+                        native_bg, _ = should_use_native_background(
+                            client_info=_get_client_info(client),
+                            progress_token=_extract_progress_token(message),
+                        )
                     requested = 0.0
                     if name in ("codex_ask", "codex_run_task"):
                         requested = args.get("sync_wait_sec", DEFAULT_SYNC_WAIT_SEC)

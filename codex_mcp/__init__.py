@@ -7,6 +7,8 @@ from codex_mcp.discovery import (
     _parse_version_tuple,
     _query_appx_install_location,
     find_codex_exe,
+    inspect_codex_exe,
+    probe_codex_version,
     read_codex_defaults,
 )
 from codex_mcp.git_audit import (
@@ -17,20 +19,44 @@ from codex_mcp.git_audit import (
     get_git_status_map,
 )
 from codex_mcp.providers import PROVIDER_PRESETS, ProviderManager, ProviderStore
+from codex_mcp.runtime import (
+    HEADLESS_TOOL_NAMES,
+    build_host_runtime_report,
+    is_valid_progress_token,
+    resolve_headless_mode,
+    resolve_lock_dir,
+    should_use_native_background,
+)
 from codex_mcp.settings import SETTING_DEFINITIONS, SettingsStore
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
+from codex_mcp.workspace_guard import (
+    canonical_workspace_root,
+    is_require_git_write_enabled,
+    validate_workspace_write,
+)
 
 __all__ = [
     "__version__",
     "CodexAppServerClient",
+    "HEADLESS_TOOL_NAMES",
     "ProviderManager",
     "ProviderStore",
     "PROVIDER_PRESETS",
     "SettingsStore",
     "SETTING_DEFINITIONS",
     "TelemetryStore",
+    "build_host_runtime_report",
+    "canonical_workspace_root",
     "find_codex_exe",
+    "inspect_codex_exe",
+    "is_require_git_write_enabled",
+    "is_valid_progress_token",
+    "probe_codex_version",
     "read_codex_defaults",
+    "resolve_headless_mode",
+    "resolve_lock_dir",
+    "should_use_native_background",
+    "validate_workspace_write",
     "get_git_status_map",
     "compute_git_delta",
 ]

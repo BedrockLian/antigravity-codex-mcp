@@ -22,11 +22,17 @@ from typing import Any
 import uuid
 
 from codex_mcp.__version__ import __version__
-from codex_mcp.discovery import find_codex_exe, read_codex_defaults
+from codex_mcp.discovery import find_codex_exe, inspect_codex_exe, read_codex_defaults
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map, _git_root
 from codex_mcp.providers import ProviderManager
+from codex_mcp.runtime import build_host_runtime_report, should_use_native_background
 from codex_mcp.settings import SettingsStore
 from codex_mcp.telemetry import CancellationToken, TelemetryStore, _normalize_token_usage
+from codex_mcp.workspace_guard import (
+    canonical_workspace_root,
+    is_require_git_write_enabled,
+    validate_workspace_write,
+)
 
 
 _ITEM_LABELS = {
@@ -132,6 +138,7 @@ class CodexAppServerClient:
         self._job_progress_sinks: dict[str, dict[object, Callable[[str], None]]] = {}
         self._user_agent: str | None = None
         self._account: dict[str, Any] = {}
+        self._client_info: dict[str, Any] | None = None
         self._ask_cwd: str | None = None
         self._worker_threads: set[threading.Thread] = set()
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
@@ -178,6 +185,14 @@ class CodexAppServerClient:
         if not self._resolved_exe or not os.path.isfile(self._resolved_exe):
             self._resolved_exe = find_codex_exe(self._explicit_exe)
         return self._resolved_exe
+
+    def set_client_info(self, client_info: dict[str, Any] | None) -> None:
+        with self._state_lock:
+            self._client_info = dict(client_info) if isinstance(client_info, dict) else None
+
+    def get_client_info(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            return dict(self._client_info) if isinstance(self._client_info, dict) else None
 
     def _get_ask_cwd(self) -> str:
         with self._state_lock:
@@ -468,6 +483,10 @@ class CodexAppServerClient:
     def run_doctor(self) -> dict[str, Any]:
         defaults = read_codex_defaults()
         allow_api_key = self._allow_api_key()
+        host_runtime = build_host_runtime_report(
+            client_info=self.get_client_info(),
+            state_dir=self.telemetry.path.parent,
+        )
         report: dict[str, Any] = {
             "ok": False,
             "server_version": __version__,
@@ -478,14 +497,23 @@ class CodexAppServerClient:
             "telemetry_storage": "local_jsonl",
             "auth_mode": "api_key" if allow_api_key else "chatgpt_official",
             "codex_exe": None,
+            "codex_exe_source": None,
+            "codex_version": None,
             "user_agent": None,
             "account": {},
             "configured_default_model": defaults.get("default_model"),
             "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
             "model_count": 0,
             "ui_bundles": {},
+            "host_runtime": host_runtime,
         }
         errors = []
+        warnings = []
+        if not host_runtime["lock_dir"]["writable"]:
+            warnings.append(
+                f"Lock directory is not writable ({host_runtime['lock_dir']['path']}): "
+                f"{host_runtime['lock_dir']['error']}"
+            )
         if sys.version_info < (3, 11):
             errors.append("Python 3.11 or newer is required.")
 
@@ -505,7 +533,20 @@ class CodexAppServerClient:
                 errors.append(f"UI bundle is missing or empty: {path}")
 
         try:
-            report["codex_exe"] = self.codex_exe
+            if self._resolved_exe and os.path.isfile(self._resolved_exe):
+                report["codex_exe"] = self._resolved_exe
+            try:
+                exe_info = inspect_codex_exe(self._explicit_exe, probe_version=True)
+                if report["codex_exe"] is None:
+                    report["codex_exe"] = exe_info["path"]
+                    self._resolved_exe = exe_info["path"]
+                report["codex_exe_source"] = exe_info.get("source")
+                report["codex_version"] = exe_info.get("version")
+                if exe_info.get("warning"):
+                    warnings.append(exe_info["warning"])
+            except FileNotFoundError:
+                if report["codex_exe"] is None:
+                    report["codex_exe"] = self.codex_exe
             self.ensure_started()
             models = self.list_models()
             for key in ("user_agent", "account", "configured_default_model", "configured_default_reasoning_effort"):
@@ -520,6 +561,8 @@ class CodexAppServerClient:
             errors.append(str(exc))
 
         report["ok"] = not errors
+        if warnings:
+            report["warnings"] = warnings
         if errors:
             report["errors"] = errors
         return report
@@ -555,7 +598,7 @@ class CodexAppServerClient:
         if not enabled:
             yield
             return
-        key = os.path.normcase(os.path.realpath(_git_root(cwd) or cwd))
+        key = canonical_workspace_root(cwd)
         with self._state_lock:
             lock, users = self._workspace_locks.get(key, (threading.Lock(), 0))
             self._workspace_locks[key] = (lock, users + 1)
@@ -910,11 +953,19 @@ class CodexAppServerClient:
         progress_hook: Callable[[str], None] | None = None,
         deadline: float | None = None,
         cancel_token: CancellationToken | None = None,
+        native_background: bool | None = None,
     ) -> dict[str, Any]:
         route = self.providers.resolve_route(model, thread_id)
         if route is not None and sandbox == "workspace-write" and not self.settings.get_bool("allow_external_workspace_write", True):
             raise ValueError("Third-party workspace-write is disabled in Settings (allow_external_workspace_write).")
-        native_bg = sync_wait_sec is None and _is_native_background_enabled()
+        if native_background is None:
+            resolved_native_bg, _ = should_use_native_background(
+                client_info=self.get_client_info(),
+                progress_token=None,
+            )
+        else:
+            resolved_native_bg = bool(native_background)
+        native_bg = sync_wait_sec is None and resolved_native_bg
         wait_sec: float | None = None if native_bg else _resolve_sync_wait(sync_wait_sec)
         if deadline is None and wait_sec is not None:
             deadline = time.monotonic() + wait_sec
@@ -976,6 +1027,11 @@ class CodexAppServerClient:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         if cwd is None or not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
+        if sandbox == "workspace-write":
+            require_git = is_require_git_write_enabled(
+                setting_value=self.settings.get_bool("require_git_for_write", False),
+            )
+            validate_workspace_write(cwd, require_git=require_git)
         defaults = read_codex_defaults()
         if not self._job_slots.acquire(blocking=False):
             raise RuntimeError("Task capacity reached (16); wait for a task to finish.")

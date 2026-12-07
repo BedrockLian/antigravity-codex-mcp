@@ -8,7 +8,8 @@
       "enabled": true,
       "timeoutSeconds": 3600,
       "env": {
-        "CODEX_MCP_NATIVE_BACKGROUND": "1"
+        "CODEX_MCP_NATIVE_BACKGROUND": "auto",
+        "CODEX_MCP_HEADLESS": "auto"
       },
       "tools": {
         "codex_list_models": {

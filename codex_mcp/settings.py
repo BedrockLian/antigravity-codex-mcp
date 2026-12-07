@@ -70,6 +70,16 @@ SETTING_DEFINITIONS: list[dict[str, Any]] = [
         "desc_zh": "关闭后，第三方模型仍可读写与编辑文件，但禁止调用 run_command 执行本机命令。",
         "desc_en": "When disabled, third-party models can still read/edit files but run_command shell execution is blocked.",
     },
+    {
+        "key": "require_git_for_write",
+        "type": "bool",
+        "default": False,
+        "group": "safety",
+        "label_zh": "仅允许在 Git 仓库内执行 workspace-write",
+        "label_en": "Require Git Repository for Workspace Write",
+        "desc_zh": "开启后，除始终拦截的系统根目录、用户家目录与 Orca Bot Home 外，也禁止对普通非 Git 目录执行 workspace-write（环境变量 CODEX_MCP_REQUIRE_GIT_WRITE 可覆盖）。",
+        "desc_en": "When enabled, block workspace-write outside Git repositories in addition to always-guarded roots and Orca bot homes (CODEX_MCP_REQUIRE_GIT_WRITE overrides).",
+    },
 ]
 
 _KNOWN_DEFS: dict[str, dict[str, Any]] = {item["key"]: item for item in SETTING_DEFINITIONS}
