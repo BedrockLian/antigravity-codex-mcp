@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import time
 from typing import Any, Callable
 
@@ -110,7 +111,9 @@ if os.name == "nt":
             handle = _kernel32.CreateJobObjectW(None, None)
             if not handle:
                 raise ctypes.WinError(ctypes.get_last_error())
+            self._lock = threading.Lock()
             self._handle: int | None = int(handle)
+            self._verified_exited = False
             try:
                 if not _kernel32.SetHandleInformation(self._handle, HANDLE_FLAG_INHERIT, 0):
                     raise ctypes.WinError(ctypes.get_last_error())
@@ -126,7 +129,13 @@ if os.name == "nt":
 
         @property
         def is_open(self) -> bool:
-            return self._handle is not None
+            with self._lock:
+                return self._handle is not None
+
+        @property
+        def verified_exited(self) -> bool:
+            with self._lock:
+                return self._verified_exited
 
         def is_inheritable(self) -> bool:
             if self._handle is None:
@@ -179,74 +188,80 @@ if os.name == "nt":
 
         def terminate_and_wait(self, *, timeout_sec: float = 10.0, poll_sec: float = 0.02) -> None:
             """Terminate every process in this Job and verify both ActiveProcesses==0 and observed handles exit."""
-            if self._handle is None:
-                return
-            if self.active_process_count() == 0:
-                return
-            tracked_handles: dict[int, int] = {}
-
-            def _track_current_pids() -> None:
-                try:
-                    pids = self.active_pids()
-                except OSError:
+            with self._lock:
+                if self._verified_exited:
                     return
-                for pid in pids:
-                    if pid <= 0 or pid in tracked_handles:
-                        continue
-                    h = _kernel32.OpenProcess(_SYNCHRONIZE, False, pid)
-                    if h:
-                        tracked_handles[pid] = int(h)
+                if self._handle is None:
+                    raise RuntimeError("Windows Job Object handle was closed before process-tree exit was verified.")
+                if self.active_process_count() == 0:
+                    self._verified_exited = True
+                    return
+                tracked_handles: dict[int, int] = {}
 
-            def _handles_still_alive() -> list[int]:
-                alive: list[int] = []
-                for pid, h in list(tracked_handles.items()):
-                    wait = _kernel32.WaitForSingleObject(wintypes.HANDLE(h), 0)
-                    if wait == _WAIT_OBJECT_0:
-                        _kernel32.CloseHandle(wintypes.HANDLE(h))
-                        tracked_handles.pop(pid, None)
-                    elif wait == _WAIT_TIMEOUT:
-                        alive.append(pid)
-                    else:
-                        _kernel32.CloseHandle(wintypes.HANDLE(h))
-                        tracked_handles.pop(pid, None)
-                return alive
-
-            try:
-                _track_current_pids()
-                if not _kernel32.TerminateJobObject(self._handle, 1):
-                    raise ctypes.WinError(ctypes.get_last_error())
-                deadline = time.monotonic() + max(0.1, timeout_sec)
-                last_reissue = time.monotonic()
-                while True:
-                    _track_current_pids()
-                    active = self.active_process_count()
-                    still_alive = _handles_still_alive()
-                    if active == 0 and not still_alive:
+                def _track_current_pids() -> None:
+                    try:
+                        pids = self.active_pids()
+                    except OSError:
                         return
-                    now = time.monotonic()
-                    if now >= deadline:
-                        pids: list[int] = []
-                        try:
-                            pids = self.active_pids()
-                        except OSError:
-                            pass
-                        raise TimeoutError(
-                            f"Windows Job Object still has {active} active process(es) "
-                            f"(job_pids={pids}, unsignaled_pids={still_alive}) after {timeout_sec:.1f}s."
-                        )
-                    if now - last_reissue >= 0.25:
-                        _kernel32.TerminateJobObject(self._handle, 1)
-                        last_reissue = now
-                    time.sleep(min(poll_sec, max(0.0, deadline - now)))
-            finally:
-                for h in tracked_handles.values():
-                    _kernel32.CloseHandle(wintypes.HANDLE(h))
+                    for pid in pids:
+                        if pid <= 0 or pid in tracked_handles:
+                            continue
+                        h = _kernel32.OpenProcess(_SYNCHRONIZE, False, pid)
+                        if h:
+                            tracked_handles[pid] = int(h)
+
+                def _handles_still_alive() -> list[int]:
+                    alive: list[int] = []
+                    for pid, h in list(tracked_handles.items()):
+                        wait = _kernel32.WaitForSingleObject(wintypes.HANDLE(h), 0)
+                        if wait == _WAIT_OBJECT_0:
+                            _kernel32.CloseHandle(wintypes.HANDLE(h))
+                            tracked_handles.pop(pid, None)
+                        elif wait == _WAIT_TIMEOUT:
+                            alive.append(pid)
+                        else:
+                            _kernel32.CloseHandle(wintypes.HANDLE(h))
+                            tracked_handles.pop(pid, None)
+                    return alive
+
+                try:
+                    _track_current_pids()
+                    if not _kernel32.TerminateJobObject(self._handle, 1):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    deadline = time.monotonic() + max(0.1, timeout_sec)
+                    last_reissue = time.monotonic()
+                    while True:
+                        _track_current_pids()
+                        active = self.active_process_count()
+                        still_alive = _handles_still_alive()
+                        if active == 0 and not still_alive:
+                            self._verified_exited = True
+                            return
+                        now = time.monotonic()
+                        if now >= deadline:
+                            pids: list[int] = []
+                            try:
+                                pids = self.active_pids()
+                            except OSError:
+                                pass
+                            raise TimeoutError(
+                                f"Windows Job Object still has {active} active process(es) "
+                                f"(job_pids={pids}, unsignaled_pids={still_alive}) after {timeout_sec:.1f}s."
+                            )
+                        if now - last_reissue >= 0.25:
+                            _kernel32.TerminateJobObject(self._handle, 1)
+                            last_reissue = now
+                        time.sleep(min(poll_sec, max(0.0, deadline - now)))
+                finally:
+                    for h in tracked_handles.values():
+                        _kernel32.CloseHandle(wintypes.HANDLE(h))
 
         def close(self) -> None:
-            handle = self._handle
-            if handle is not None:
-                self._handle = None
-                _kernel32.CloseHandle(handle)
+            with self._lock:
+                handle = self._handle
+                if handle is not None:
+                    self._handle = None
+                    _kernel32.CloseHandle(handle)
 
     def spawn_in_job(
         cmd: list[str],
@@ -310,6 +325,7 @@ if os.name == "nt":
 else:
     class WindowsProcessJob:  # pragma: no cover - non-Windows placeholder
         is_open = False
+        verified_exited = True
 
         def active_process_count(self) -> int:
             return 0

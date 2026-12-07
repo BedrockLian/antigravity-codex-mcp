@@ -24,7 +24,14 @@ import uuid
 
 from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, inspect_codex_exe, read_codex_defaults
-from codex_mcp.file_state import LOCK_POLL_SEC, ipc_lock, lock_path
+from codex_mcp.file_state import (
+    LOCK_POLL_SEC,
+    ipc_lock,
+    lock_path,
+    read_workspace_taint,
+    workspace_taint_path,
+    write_workspace_taint,
+)
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map, _git_root
 from codex_mcp.jobs import ACTIVE_JOB_STATES, MAX_FINISHED_JOBS, current_job_owner, update_job_records
 from codex_mcp.process_tree import WindowsProcessJob, spawn_in_job
@@ -141,7 +148,6 @@ class CodexAppServerClient:
         self._job_slots = threading.BoundedSemaphore(16)
         self._stopping = threading.Event()
         self._workspace_locks: dict[str, tuple[threading.Lock, int]] = {}
-        self._tainted_workspaces: dict[str, str] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_events: dict[str, threading.Event] = {}
         self._finished_jobs: deque[str] = deque()
@@ -664,12 +670,6 @@ class CodexAppServerClient:
             return
         key = canonical_workspace_root(cwd)
         with self._state_lock:
-            taint_reason = self._tainted_workspaces.get(key)
-            if taint_reason:
-                raise RuntimeError(
-                    f"Workspace write is blocked after unconfirmed process-tree shutdown ({key}): {taint_reason}. "
-                    "Inspect the workspace for surviving processes and restart the MCP service before retrying."
-                )
             lock, users = self._workspace_locks.get(key, (threading.Lock(), 0))
             self._workspace_locks[key] = (lock, users + 1)
         deadline = time.monotonic() + timeout_sec
@@ -685,6 +685,14 @@ class CodexAppServerClient:
             try:
                 with ipc_lock(lock_path("workspace", key), cancel_check=cancel_check,
                               timeout_sec=max(0.0, deadline - time.monotonic())):
+                    taint = read_workspace_taint(key)
+                    if taint is not None:
+                        taint_file = taint.get("path") or str(workspace_taint_path(key))
+                        raise RuntimeError(
+                            f"Workspace write is blocked after unconfirmed process-tree shutdown ({key}): "
+                            f"{taint.get('reason') or 'unknown error'}. "
+                            f"Inspect the workspace for surviving processes and remove '{taint_file}' before retrying."
+                        )
                     yield
             finally:
                 lock.release()
@@ -1014,19 +1022,29 @@ class CodexAppServerClient:
         finally:
             try:
                 if write_may_be_running or write_needs_tree_cleanup:
-                    with self._lifecycle_lock:
-                        if self._proc is writing_proc:
-                            _LOG.warning(
-                                "Stopping Codex app-server %s (tree_cleanup=%s) before releasing workspace lock.",
-                                writing_proc.pid,
-                                write_needs_tree_cleanup,
-                            )
-                            try:
+                    key = canonical_workspace_root(cwd)
+                    try:
+                        with self._lifecycle_lock:
+                            if self._proc is writing_proc:
+                                _LOG.warning(
+                                    "Stopping Codex app-server %s (tree_cleanup=%s) before releasing workspace lock.",
+                                    writing_proc.pid,
+                                    write_needs_tree_cleanup,
+                                )
                                 self._terminate_proc_locked()
-                            except RuntimeError as exc:
-                                with self._state_lock:
-                                    self._tainted_workspaces[canonical_workspace_root(cwd)] = str(exc)
-                                raise
+                        if writing_job is not None and not writing_job.verified_exited:
+                            try:
+                                writing_job.terminate_and_wait(timeout_sec=10.0)
+                            finally:
+                                writing_job.close()
+                            if writing_proc is not None and writing_proc.poll() is None:
+                                writing_proc.wait(timeout=5)
+                    except Exception as exc:
+                        try:
+                            write_workspace_taint(key, str(exc))
+                        except OSError as taint_exc:
+                            _LOG.error("Failed to persist workspace taint marker for %s: %s", key, taint_exc)
+                        raise RuntimeError(f"Could not verify Codex process-tree shutdown: {exc}") from exc
             finally:
                 with self._state_lock:
                     if self._thread_queues.get(tid) is event_queue:

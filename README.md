@@ -285,7 +285,7 @@ cd ui && npm install && npm run build
 
 每个服务最多接收 16 个未完成任务，共享的 `codex-mcp-jobs.json` 保留最近 200 条终态记录和仍活跃的记录。可从另一个使用同一状态文件的服务查询任务。取消活跃任务需发给启动它的服务。Windows 使用 PID 和进程创建时间识别任务归属。只有确认原进程退出或 PID 已复用，未完成任务才会显示 `interrupted`。旧格式缺少归属信息、查询权限不足或身份无法确认时，记录保持原状态。升级前请先退出仍在使用旧格式写入的 MCP 服务。恢复不会重跑任务，重试前先检查工作区。
 
-`workspace-write` 会锁定实际 Git 工作树。同一工作树的子目录、Windows 大小写变体和目录联接共享写锁。等待写锁的任务可以取消，最长等待取任务超时和 30 分钟中的较小值。Windows 上每个 MCP 实例的 `codex app-server` 在挂起启动时即纳管到独占且不可继承的 Job Object（`KILL_ON_JOB_CLOSE`）；若纳管失败则显式拒绝 `workspace-write`。已发出的 Windows 可写 turn 一旦被取消或超时（含已收到 `interrupted` 或终态待确认路径），服务会保持工作树写锁直到主动终止该 Job 并确认 `ActiveProcesses == 0` 再释放锁；同一 app-server 上的其他并发 turn 会收到明确断开/中断结果，下一单自动拉起新的 app-server。宿主若被强制终止，OS 会在关闭句柄时触发锁释放与 `KILL_ON_JOB_CLOSE` 清理，仍建议先确认工作树无残留写入后再继续。
+`workspace-write` 会锁定实际 Git 工作树。同一工作树的子目录、Windows 大小写变体和目录联接共享写锁。等待写锁的任务可以取消，最长等待取任务超时和 30 分钟中的较小值。Windows 上每个 MCP 实例的 `codex app-server` 在挂起启动时即纳管到独占且不可继承的 Job Object（`KILL_ON_JOB_CLOSE`）；若纳管失败则显式拒绝 `workspace-write`。已发出的 Windows 可写 turn 一旦被取消或超时（含已收到 `interrupted`、取消后竟态 `completed` 或终态待确认路径），服务会保持工作树写锁直到主动终止对应代际的 Job 并确认 `ActiveProcesses == 0` 且已跟踪后代进程句柄退出后再释放锁；若进程树退出无法确认，会在释放写锁前向锁目录写入共享 `.taint.json` 阻断标记，拦截同实例已排队任务与其他 MCP 实例对该工作树的后续写入，直至人工核实无残留进程并移除该标记。同实例其他并发 turn 会收到明确断开/中断结果，下一单自动拉起新的 app-server。宿主若被强制终止，OS 会在关闭句柄时触发锁释放与 `KILL_ON_JOB_CLOSE` 清理，仍建议先确认工作树无残留写入后再继续。
 
 遥测追加、读取、裁剪和清空共用一个跨进程锁。超过 2200 条时裁剪到最新 2000 条。实时调用和长轮询序号由各服务独立维护。
 

@@ -2,13 +2,15 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 import errno
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
 import time
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from .runtime import resolve_lock_dir
 
@@ -34,6 +36,49 @@ def lock_path(kind: str, key: str, state_dir: Path | None = None) -> Path:
 def state_lock_path(kind: str, path: Path) -> Path:
     real = path.resolve()
     return lock_path(kind, os.path.normcase(str(real)), real.parent)
+
+
+def workspace_taint_path(key: str, state_dir: Path | None = None) -> Path:
+    digest = hashlib.sha256(os.fsencode(key)).hexdigest()
+    return resolve_lock_dir(state_dir) / f"workspace-{digest}.taint.json"
+
+
+def read_workspace_taint(key: str, state_dir: Path | None = None) -> dict[str, Any] | None:
+    """Return the shared on-disk taint record for a workspace if present (fail-closed on corrupt files)."""
+    path = workspace_taint_path(key, state_dir)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return {"workspace": key, "reason": f"Unreadable taint marker: {exc}", "path": str(path)}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data.setdefault("path", str(path))
+            return data
+    except ValueError:
+        pass
+    return {"workspace": key, "reason": "Corrupted workspace taint marker.", "path": str(path)}
+
+
+def write_workspace_taint(
+    key: str,
+    reason: str,
+    *,
+    state_dir: Path | None = None,
+    pid: int | None = None,
+) -> Path:
+    """Persist a cross-process workspace taint marker (caller should hold the workspace IPC lock)."""
+    path = workspace_taint_path(key, state_dir)
+    payload = {
+        "workspace": key,
+        "reason": reason,
+        "owner_pid": os.getpid() if pid is None else pid,
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return path
 
 
 def _try_lock(file: BinaryIO) -> bool:

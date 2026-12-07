@@ -18,9 +18,11 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from codex_mcp.client import CodexAppServerClient
+from codex_mcp.file_state import read_workspace_taint, workspace_taint_path
 from codex_mcp.jobs import process_creation_time
 from codex_mcp.process_tree import WindowsProcessJob, spawn_in_job
 from codex_mcp.telemetry import TelemetryStore
+from codex_mcp.workspace_guard import canonical_workspace_root
 
 
 def _pid_alive(pid: int) -> bool:
@@ -125,9 +127,14 @@ def _host_peer_runner() -> None:
         client._jobs_path = state_dir / "jobs.json"
         client.telemetry = TelemetryStore(state_dir / "telemetry.jsonl")
         prompt = os.environ["TEST_PROMPT"]
-        res = client.run_task(prompt=prompt, cwd=repo, sandbox="workspace-write", sync_wait_sec=30)
-        print(json.dumps(res), flush=True)
-        client.shutdown()
+        try:
+            res = client.run_task(prompt=prompt, cwd=repo, sandbox="workspace-write", sync_wait_sec=30)
+            print(json.dumps(res), flush=True)
+        except Exception as exc:
+            print(json.dumps({"error": str(exc)}), flush=True)
+            sys.exit(2)
+        finally:
+            client.shutdown()
 
 
 @unittest.skipUnless(os.name == "nt", "Windows Job Object process-tree tests are Windows-specific")
@@ -223,12 +230,15 @@ class TestWindowsProcessTreeIsolation(unittest.TestCase):
         self.assertEqual(len(created_jobs), 1)
         self.assertFalse(created_jobs[0].is_open)
 
-    def test_unconfirmed_tree_shutdown_taints_workspace_for_subsequent_writes(self) -> None:
+    def test_unconfirmed_tree_shutdown_blocks_queued_same_process_and_independent_peer(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
             marker_dir = Path(tmp) / "markers"
             marker_dir.mkdir()
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            lock_dir = state_dir / "locks"
             popen = subprocess.Popen
 
             def patched_popen(args, *rest, **kwargs):
@@ -239,7 +249,110 @@ class TestWindowsProcessTreeIsolation(unittest.TestCase):
             env_patch = {
                 "FAKE_MARKER_DIR": str(marker_dir),
                 "FAKE_DELAY_SEC": "2.0",
-                "CODEX_MCP_LOCK_DIR": str(Path(tmp) / "locks"),
+                "CODEX_MCP_LOCK_DIR": str(lock_dir),
+            }
+            peer_b = None
+            with (
+                mock.patch.dict(os.environ, env_patch),
+                mock.patch("codex_mcp.client.subprocess.Popen", side_effect=patched_popen),
+            ):
+                client = CodexAppServerClient(codex_exe=sys.executable)
+                client._jobs_path = state_dir / "jobs.json"
+                client.telemetry = TelemetryStore(state_dir / "telemetry.jsonl")
+                self.addCleanup(client.shutdown)
+
+                job_a = client.start_task(prompt="SPAWN_DELAYED_WRITER", cwd=str(repo), sandbox="workspace-write")
+                started_file = marker_dir / "started.txt"
+                deadline = time.monotonic() + 8.0
+                while not started_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(started_file.exists())
+
+                # 1) Queue an in-process Task B BEFORE Task A fails so Task B is already waiting on the lock.
+                job_b = client.start_task(prompt="QUICK_WRITE", cwd=str(repo), sandbox="workspace-write")
+                key = canonical_workspace_root(str(repo))
+                q_deadline = time.monotonic() + 5.0
+                while time.monotonic() < q_deadline:
+                    with client._state_lock:
+                        users = client._workspace_locks.get(key, (None, 0))[1]
+                    if users >= 2:
+                        break
+                    time.sleep(0.02)
+                self.assertGreaterEqual(users, 2, "Queued same-process Task B did not reach workspace lock")
+
+                # 2) Also launch an independent MCP subprocess Peer B waiting on the same IPC lock.
+                peer_env = dict(os.environ, **{
+                    "FAKE_MARKER_DIR": str(marker_dir),
+                    "FAKE_DELAY_SEC": "2.0",
+                    "TEST_REPO": str(repo),
+                    "TEST_STATE_DIR": str(state_dir),
+                    "TEST_PROMPT": "QUICK_WRITE",
+                })
+                peer_b = subprocess.Popen(
+                    [sys.executable, "-u", __file__, "--host-peer"],
+                    env=peer_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
+                time.sleep(0.35)
+                self.assertFalse((marker_dir / "after_cancel.txt").exists())
+
+                # Trigger Task A cancellation while Job exit verification fails -> must persist shared taint file.
+                real_job = client._proc_job
+                assert real_job is not None
+                try:
+                    with mock.patch.object(real_job, "terminate_and_wait", side_effect=TimeoutError("simulated stuck child")):
+                        client.cancel_task(job_a["job_id"])
+                        final_a = client.task_status(job_a["job_id"], wait_sec=10)
+                        self.assertEqual(final_a["status"], "failed")
+                        self.assertIn("Could not verify Codex process-tree shutdown", final_a["error"] or "")
+
+                    # Shared taint marker must exist on disk.
+                    taint_record = read_workspace_taint(key)
+                    self.assertIsNotNone(taint_record)
+
+                    # Queued same-process Task B must be blocked upon acquiring the lock without writing.
+                    final_b = client.task_status(job_b["job_id"], wait_sec=10)
+                    self.assertEqual(final_b["status"], "failed")
+                    self.assertIn("Workspace write is blocked after unconfirmed process-tree shutdown", final_b["error"] or "")
+
+                    # Independent waiting MCP subprocess Peer B must also be blocked without writing.
+                    out_b, err_b = peer_b.communicate(timeout=15)
+                    self.assertEqual(peer_b.returncode, 2, f"Peer B unexpectedly succeeded: out={out_b} err={err_b}")
+                    payload_b = json.loads(out_b.strip().splitlines()[-1])
+                    self.assertIn("Workspace write is blocked after unconfirmed process-tree shutdown", payload_b["error"])
+                    self.assertFalse((marker_dir / "after_cancel.txt").exists())
+
+                    # After operator clears the taint marker, writes resume cleanly.
+                    workspace_taint_path(key).unlink()
+                    resumed = client.run_task(prompt="QUICK_WRITE", cwd=str(repo), sandbox="workspace-write", sync_wait_sec=10)
+                    self.assertEqual(resumed["status"], "completed")
+                    self.assertTrue((marker_dir / "after_cancel.txt").exists())
+                finally:
+                    if peer_b is not None and peer_b.poll() is None:
+                        peer_b.kill()
+                        peer_b.wait(timeout=5)
+
+    def test_replaced_proc_still_verifies_old_generation_job_or_taints(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            marker_dir = Path(tmp) / "markers"
+            marker_dir.mkdir()
+            lock_dir = Path(tmp) / "locks"
+            popen = subprocess.Popen
+
+            def patched_popen(args, *rest, **kwargs):
+                if len(args) >= 3 and args[1:3] == ["app-server", "--stdio"]:
+                    args = [sys.executable, "-u", __file__, "--fake-app-server"]
+                return popen(args, *rest, **kwargs)
+
+            env_patch = {
+                "FAKE_MARKER_DIR": str(marker_dir),
+                "FAKE_DELAY_SEC": "2.5",
+                "CODEX_MCP_LOCK_DIR": str(lock_dir),
             }
             with (
                 mock.patch.dict(os.environ, env_patch),
@@ -250,25 +363,50 @@ class TestWindowsProcessTreeIsolation(unittest.TestCase):
                 client.telemetry = TelemetryStore(Path(tmp) / "telemetry.jsonl")
                 self.addCleanup(client.shutdown)
 
+                # Subcase A: self._proc is replaced before finally, but old_job is still open -> old_job is terminated & verified directly.
                 job_a = client.start_task(prompt="SPAWN_DELAYED_WRITER", cwd=str(repo), sandbox="workspace-write")
                 started_file = marker_dir / "started.txt"
                 deadline = time.monotonic() + 8.0
                 while not started_file.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 self.assertTrue(started_file.exists())
+                child_pid = int((marker_dir / "child_pid.txt").read_text(encoding="utf-8").strip())
+                old_job = client._proc_job
+                assert old_job is not None
 
-                real_job = client._proc_job
-                assert real_job is not None
-                with mock.patch.object(real_job, "terminate_and_wait", side_effect=TimeoutError("simulated stuck child")):
-                    client.cancel_task(job_a["job_id"])
-                    final_a = client.task_status(job_a["job_id"], wait_sec=10)
-                    self.assertEqual(final_a["status"], "failed")
-                    self.assertIn("Could not verify Codex process-tree shutdown", final_a["error"] or "")
+                # Simulate client._proc pointing to a different generation while old_job is still open.
+                with client._state_lock:
+                    client._proc = None
+                    client._proc_job = None
+                    client._notify_disconnected_locked()
 
-                # Subsequent workspace-write on the same worktree fails fast while tainted.
+                final_a = client.task_status(job_a["job_id"], wait_sec=10)
+                self.assertEqual(final_a["status"], "failed")
+                self.assertTrue(old_job.verified_exited)
+                self.assertFalse(_pid_alive(child_pid))
+                self.assertIsNone(read_workspace_taint(canonical_workspace_root(str(repo))))
+
+                # Subcase B: self._proc is replaced AND old_job handle was closed without verified exit -> must taint workspace on disk.
+                started_file.unlink()
+                job_b = client.start_task(prompt="SPAWN_DELAYED_WRITER", cwd=str(repo), sandbox="workspace-write")
+                deadline = time.monotonic() + 8.0
+                while not started_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(started_file.exists())
+                old_job_b = client._proc_job
+                assert old_job_b is not None
+                old_job_b.close()  # Closed without verified_exited!
+                with client._state_lock:
+                    client._proc = None
+                    client._proc_job = None
+                    client._notify_disconnected_locked()
+
+                final_b = client.task_status(job_b["job_id"], wait_sec=10)
+                self.assertEqual(final_b["status"], "failed")
+                self.assertIn("Could not verify Codex process-tree shutdown", final_b["error"] or "")
+                self.assertIsNotNone(read_workspace_taint(canonical_workspace_root(str(repo))))
                 with self.assertRaisesRegex(RuntimeError, "Workspace write is blocked after unconfirmed process-tree shutdown"):
                     client.run_task(prompt="QUICK_WRITE", cwd=str(repo), sandbox="workspace-write", sync_wait_sec=5)
-                self.assertFalse((marker_dir / "after_cancel.txt").exists())
 
     def test_interrupted_write_kills_descendant_interrupts_sibling_and_restarts_cleanly(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
