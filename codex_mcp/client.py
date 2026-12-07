@@ -25,6 +25,7 @@ import uuid
 from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, inspect_codex_exe, read_codex_defaults
 from codex_mcp.file_state import (
+    IpcLockHandle,
     LOCK_POLL_SEC,
     ipc_lock,
     lock_path,
@@ -123,6 +124,38 @@ class _PendingRequest:
         self.response: dict[str, Any] | None = None
 
 
+class _WorkspaceLockLease:
+    """Bound to one acquired workspace IPC lock so cleanup always targets the exact locked key."""
+
+    def __init__(self, key: str, ipc_handle: IpcLockHandle) -> None:
+        self.key = key
+        self._ipc_handle = ipc_handle
+
+    @property
+    def retained(self) -> bool:
+        return self._ipc_handle.retained
+
+    def mark_tainted(self, reason: str) -> None:
+        """Record cross-process taint using the exact locked key; fall back to inline lock or retain lock."""
+        try:
+            write_workspace_taint(self.key, reason)
+            return
+        except OSError as exc:
+            _LOG.warning(
+                "Could not write sidecar taint file for %s (%s); falling back to inline lock taint.",
+                self.key, exc,
+            )
+        try:
+            self._ipc_handle.write_inline_taint(self.key, reason)
+            return
+        except OSError as inline_exc:
+            _LOG.error(
+                "Could not persist inline lock taint for %s (%s); retaining workspace lock to block subsequent writers.",
+                self.key, inline_exc,
+            )
+            self._ipc_handle.retain_on_exit()
+
+
 class CodexAppServerClient:
     """Thread-safe persistent wrapper around official `codex app-server --stdio`."""
 
@@ -148,6 +181,7 @@ class CodexAppServerClient:
         self._job_slots = threading.BoundedSemaphore(16)
         self._stopping = threading.Event()
         self._workspace_locks: dict[str, tuple[threading.Lock, int]] = {}
+        self._active_workspace_lease = threading.local()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_events: dict[str, threading.Event] = {}
         self._finished_jobs: deque[str] = deque()
@@ -664,15 +698,16 @@ class CodexAppServerClient:
     def _workspace_lock(
         self, cwd: str, enabled: bool, *, cancel_check: Callable[[], bool] | None = None,
         timeout_sec: float = WORKSPACE_LOCK_WAIT_SEC,
-    ) -> Iterator[None]:
+    ) -> Iterator[_WorkspaceLockLease | None]:
         if not enabled:
-            yield
+            yield None
             return
         key = canonical_workspace_root(cwd)
         with self._state_lock:
             lock, users = self._workspace_locks.get(key, (threading.Lock(), 0))
             self._workspace_locks[key] = (lock, users + 1)
         deadline = time.monotonic() + timeout_sec
+        lease: _WorkspaceLockLease | None = None
         try:
             while True:
                 if cancel_check is not None and cancel_check():
@@ -684,25 +719,33 @@ class CodexAppServerClient:
                     raise TimeoutError(f"Timed out waiting for the workspace write lock: {key}")
             try:
                 with ipc_lock(lock_path("workspace", key), cancel_check=cancel_check,
-                              timeout_sec=max(0.0, deadline - time.monotonic())):
-                    taint = read_workspace_taint(key)
+                              timeout_sec=max(0.0, deadline - time.monotonic())) as ipc_handle:
+                    taint = read_workspace_taint(key) or ipc_handle.read_inline_taint()
                     if taint is not None:
                         taint_file = taint.get("path") or str(workspace_taint_path(key))
                         raise RuntimeError(
                             f"Workspace write is blocked after unconfirmed process-tree shutdown ({key}): "
                             f"{taint.get('reason') or 'unknown error'}. "
-                            f"Inspect the workspace for surviving processes and remove '{taint_file}' before retrying."
+                            f"Inspect the workspace for surviving processes and clear '{taint_file}' before retrying."
                         )
-                    yield
+                    lease = _WorkspaceLockLease(key, ipc_handle)
+                    previous_lease = getattr(self._active_workspace_lease, "current", None)
+                    self._active_workspace_lease.current = lease
+                    try:
+                        yield lease
+                    finally:
+                        self._active_workspace_lease.current = previous_lease
             finally:
-                lock.release()
+                if lease is None or not lease.retained:
+                    lock.release()
         finally:
-            with self._state_lock:
-                _, users = self._workspace_locks[key]
-                if users == 1:
-                    del self._workspace_locks[key]
-                else:
-                    self._workspace_locks[key] = (lock, users - 1)
+            if lease is None or not lease.retained:
+                with self._state_lock:
+                    _, users = self._workspace_locks[key]
+                    if users == 1:
+                        del self._workspace_locks[key]
+                    else:
+                        self._workspace_locks[key] = (lock, users - 1)
 
     def _start_or_resume_thread(
         self,
@@ -855,6 +898,9 @@ class CodexAppServerClient:
         turn_id: str | None = None
         write_may_be_running = False
         write_needs_tree_cleanup = False
+        workspace_lease: _WorkspaceLockLease | None = (
+            getattr(self._active_workspace_lease, "current", None) if sandbox_type == "workspaceWrite" else None
+        )
         token_usage: dict[str, int] | None = None
         try:
             if progress_cb:
@@ -1022,7 +1068,6 @@ class CodexAppServerClient:
         finally:
             try:
                 if write_may_be_running or write_needs_tree_cleanup:
-                    key = canonical_workspace_root(cwd)
                     try:
                         with self._lifecycle_lock:
                             if self._proc is writing_proc:
@@ -1040,10 +1085,13 @@ class CodexAppServerClient:
                             if writing_proc is not None and writing_proc.poll() is None:
                                 writing_proc.wait(timeout=5)
                     except Exception as exc:
-                        try:
-                            write_workspace_taint(key, str(exc))
-                        except OSError as taint_exc:
-                            _LOG.error("Failed to persist workspace taint marker for %s: %s", key, taint_exc)
+                        if workspace_lease is not None:
+                            workspace_lease.mark_tainted(str(exc))
+                        else:
+                            try:
+                                write_workspace_taint(canonical_workspace_root(cwd), str(exc))
+                            except OSError as taint_exc:
+                                _LOG.error("Failed to persist workspace taint marker for %s: %s", cwd, taint_exc)
                         raise RuntimeError(f"Could not verify Codex process-tree shutdown: {exc}") from exc
             finally:
                 with self._state_lock:
