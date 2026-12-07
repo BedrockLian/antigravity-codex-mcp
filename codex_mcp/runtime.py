@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Mapping
+
+
+_CLIENT_TOKEN_RE = re.compile(r"[-_.\s/]+")
 
 
 HEADLESS_TOOL_NAMES: frozenset[str] = frozenset({
@@ -87,13 +91,14 @@ def resolve_headless_mode(
     if not name:
         return False, "auto:default_desktop_compatible"
 
-    if name in _VERIFIED_HEADLESS_CLIENTS or ("cli" in name and "desktop" not in name and "ide" not in name):
+    tokens = set(_CLIENT_TOKEN_RE.split(name))
+    if name in _VERIFIED_HEADLESS_CLIENTS or ("cli" in tokens and "desktop" not in tokens and "ide" not in tokens):
         return True, f"auto:client_info={name}"
 
     if (
         name.startswith("antigravity")
-        and "desktop" not in name
-        and "ide" not in name
+        and "desktop" not in tokens
+        and "ide" not in tokens
         and source.get("ORCA_STRUCTURED_SESSION", "").strip() == "1"
         and source.get("ORCA_SHARED_TOOL_PROCESS_PROVIDER", "").strip().lower() == "antigravity"
     ):

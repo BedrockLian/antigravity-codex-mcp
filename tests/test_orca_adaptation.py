@@ -139,6 +139,26 @@ class TestHeadlessAndDesktopRegression(unittest.TestCase):
         self.assertTrue(headless_orca_ag)
         self.assertIn("orca_structured_host", reason_orca)
 
+        # Regression: 'antigravity-client' contains 'cli' as a substring of 'client'
+        # and must NOT be misclassified as headless on Desktop without Orca env.
+        headless_ag_client_desktop, reason_ag_desktop = resolve_headless_mode(
+            {"name": "antigravity-client", "version": "v1.0.0"},
+            {"CODEX_MCP_HEADLESS": "auto"},
+        )
+        self.assertFalse(headless_ag_client_desktop)
+        self.assertIn("desktop_client", reason_ag_desktop)
+
+        headless_ag_client_orca, reason_ag_orca = resolve_headless_mode(
+            {"name": "antigravity-client", "version": "v1.0.0"},
+            {
+                "CODEX_MCP_HEADLESS": "auto",
+                "ORCA_STRUCTURED_SESSION": "1",
+                "ORCA_SHARED_TOOL_PROCESS_PROVIDER": "antigravity",
+            },
+        )
+        self.assertTrue(headless_ag_client_orca)
+        self.assertIn("orca_structured_host", reason_ag_orca)
+
 
 class TestAdaptiveNativeBackground(unittest.TestCase):
     def test_valid_progress_token_accepts_zero_and_rejects_bool_or_empty(self) -> None:
