@@ -66,6 +66,8 @@ def _orca_host_hints(env: Mapping[str, str]) -> list[str]:
         hints.append(f"ORCA_SHARED_TOOL_PROCESS_PROVIDER={provider}")
     if env.get("ORCA_CLI_COMMAND", "").strip():
         hints.append("ORCA_CLI_COMMAND")
+    if env.get("ORCA_AGENT_SESSION_ID", "").strip():
+        hints.append("ORCA_AGENT_SESSION_ID")
     return hints
 
 
@@ -100,7 +102,11 @@ def resolve_headless_mode(
         and "desktop" not in tokens
         and "ide" not in tokens
         and source.get("ORCA_STRUCTURED_SESSION", "").strip() == "1"
-        and source.get("ORCA_SHARED_TOOL_PROCESS_PROVIDER", "").strip().lower() == "antigravity"
+        and (
+            source.get("ORCA_SHARED_TOOL_PROCESS_PROVIDER", "").strip().lower() == "antigravity"
+            or bool(source.get("ORCA_CLI_COMMAND", "").strip())
+            or bool(source.get("ORCA_AGENT_SESSION_ID", "").strip())
+        )
     ):
         return True, f"auto:orca_structured_host({name})"
 

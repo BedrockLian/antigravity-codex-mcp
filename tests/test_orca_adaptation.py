@@ -159,6 +159,30 @@ class TestHeadlessAndDesktopRegression(unittest.TestCase):
         self.assertTrue(headless_ag_client_orca)
         self.assertIn("orca_structured_host", reason_ag_orca)
 
+        # Real interactive Orca sessions expose ORCA_STRUCTURED_SESSION=1 + ORCA_CLI_COMMAND
+        # without ORCA_SHARED_TOOL_PROCESS_PROVIDER.
+        headless_ag_client_orca_cli, reason_ag_orca_cli = resolve_headless_mode(
+            {"name": "antigravity-client", "version": "v1.0.0"},
+            {
+                "CODEX_MCP_HEADLESS": "auto",
+                "ORCA_STRUCTURED_SESSION": "1",
+                "ORCA_CLI_COMMAND": r"C:\orca\orca.exe",
+            },
+        )
+        self.assertTrue(headless_ag_client_orca_cli)
+        self.assertIn("orca_structured_host", reason_ag_orca_cli)
+
+        # Bare ORCA_CLI_COMMAND without ORCA_STRUCTURED_SESSION=1 must stay Desktop-safe.
+        headless_ag_client_bare_orca_cli, reason_bare = resolve_headless_mode(
+            {"name": "antigravity-client", "version": "v1.0.0"},
+            {
+                "CODEX_MCP_HEADLESS": "auto",
+                "ORCA_CLI_COMMAND": r"C:\orca\orca.exe",
+            },
+        )
+        self.assertFalse(headless_ag_client_bare_orca_cli)
+        self.assertIn("desktop_client", reason_bare)
+
 
 class TestAdaptiveNativeBackground(unittest.TestCase):
     def test_valid_progress_token_accepts_zero_and_rejects_bool_or_empty(self) -> None:
