@@ -18,6 +18,7 @@ from codex_mcp.git_audit import (
     compute_git_delta,
     get_git_status_map,
 )
+from codex_mcp.process_tree import WindowsProcessJob, spawn_in_job
 from codex_mcp.providers import PROVIDER_PRESETS, ProviderManager, ProviderStore
 from codex_mcp.runtime import (
     HEADLESS_TOOL_NAMES,
@@ -45,6 +46,7 @@ __all__ = [
     "SettingsStore",
     "SETTING_DEFINITIONS",
     "TelemetryStore",
+    "WindowsProcessJob",
     "build_host_runtime_report",
     "canonical_workspace_root",
     "find_codex_exe",
@@ -56,6 +58,7 @@ __all__ = [
     "resolve_headless_mode",
     "resolve_lock_dir",
     "should_use_native_background",
+    "spawn_in_job",
     "validate_workspace_write",
     "get_git_status_map",
     "compute_git_delta",

@@ -27,6 +27,7 @@ from codex_mcp.discovery import find_codex_exe, inspect_codex_exe, read_codex_de
 from codex_mcp.file_state import LOCK_POLL_SEC, ipc_lock, lock_path
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map, _git_root
 from codex_mcp.jobs import ACTIVE_JOB_STATES, MAX_FINISHED_JOBS, current_job_owner, update_job_records
+from codex_mcp.process_tree import WindowsProcessJob, spawn_in_job
 from codex_mcp.providers import ProviderManager
 from codex_mcp.runtime import build_host_runtime_report, probe_lock_dir, resolve_lock_dir, should_use_native_background
 from codex_mcp.settings import SettingsStore
@@ -122,6 +123,8 @@ class CodexAppServerClient:
         self._explicit_exe = codex_exe
         self._resolved_exe: str | None = None
         self._proc: subprocess.Popen[str] | None = None
+        self._proc_job: WindowsProcessJob | None = None
+        self._proc_job_error: str | None = None
         self._lifecycle_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -357,8 +360,9 @@ class CodexAppServerClient:
         exe = self.codex_exe
         env = self._build_env()
         try:
-            proc = subprocess.Popen(
+            proc, proc_job, proc_job_error = spawn_in_job(
                 [exe, "app-server", "--stdio"],
+                popen_fn=subprocess.Popen,
                 cwd=str(Path.home()),
                 env=env,
                 stdin=subprocess.PIPE,
@@ -368,9 +372,12 @@ class CodexAppServerClient:
                 encoding="utf-8",
                 errors="replace",
             )
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             raise self._app_server_error(f"Could not start Codex app-server: {exc}") from exc
-        self._proc = proc
+        with self._state_lock:
+            self._proc = proc
+            self._proc_job = proc_job
+            self._proc_job_error = proc_job_error
         stderr_thread = threading.Thread(target=self._read_stderr, args=(proc, self._stderr_tail), daemon=True)
         self._stderr_thread = stderr_thread
         stderr_thread.start()
@@ -399,21 +406,45 @@ class CodexAppServerClient:
 
     def _terminate_proc_locked(self) -> None:
         proc = self._proc
+        job = self._proc_job
         if proc is None:
+            if job is not None:
+                job.close()
+                with self._state_lock:
+                    self._proc_job = None
+                    self._proc_job_error = None
             return
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
+        tree_error: Exception | None = None
+        if job is not None:
+            try:
+                job.terminate_and_wait(timeout_sec=10.0)
+            except (OSError, TimeoutError) as exc:
+                tree_error = exc
+                _LOG.warning("Windows Job Object termination failed for Codex app-server %s: %s", proc.pid, exc)
+            finally:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    _LOG.warning("Waiting for Codex app-server %s to exit after Job stop failed: %s", proc.pid, exc)
+                job.close()
+        else:
             try:
                 if proc.poll() is None:
-                    proc.kill()
-            except OSError as exc:
-                _LOG.warning("Waiting for Codex app-server %s to exit after stop failed: %s", proc.pid, exc)
-            proc.wait()
+                    proc.terminate()
+                    proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                except OSError as exc:
+                    _LOG.warning("Waiting for Codex app-server %s to exit after stop failed: %s", proc.pid, exc)
+                proc.wait()
         with self._state_lock:
             self._proc = None
+            self._proc_job = None
+            self._proc_job_error = None
             self._notify_disconnected_locked()
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=0.5)
@@ -423,6 +454,8 @@ class CodexAppServerClient:
                 proc.stdin.close()
             except OSError:
                 pass
+        if tree_error is not None:
+            raise RuntimeError(f"Could not verify Codex process-tree shutdown: {tree_error}") from tree_error
 
     def shutdown(self) -> None:
         with self._state_lock:
@@ -572,6 +605,18 @@ class CodexAppServerClient:
                 report["auth_mode"] = "chatgpt_official"
             elif allow_api_key:
                 report["auth_mode"] = "api_key"
+            with self._state_lock:
+                job = self._proc_job
+                job_error = self._proc_job_error
+            host_runtime["process_tree_isolation"] = {
+                "platform": os.name,
+                "windows_job_attached": bool(job is not None and job.is_open),
+                "error": job_error,
+            }
+            if os.name == "nt" and not (job is not None and job.is_open):
+                warnings.append(
+                    f"Windows Job Object process-tree isolation is not active: {job_error or 'unattached'}"
+                )
         except (OSError, RuntimeError) as exc:
             errors.append(str(exc))
 
@@ -789,9 +834,12 @@ class CodexAppServerClient:
             self._thread_queues[tid] = event_queue
             stderr_tail = self._stderr_tail
             writing_proc = self._proc if sandbox_type == "workspaceWrite" else None
+            writing_job = self._proc_job if writing_proc is not None else None
+            writing_job_error = self._proc_job_error if writing_proc is not None else None
 
         turn_id: str | None = None
         write_may_be_running = False
+        write_needs_tree_cleanup = False
         token_usage: dict[str, int] | None = None
         try:
             if progress_cb:
@@ -812,6 +860,11 @@ class CodexAppServerClient:
 
             if cancel_check is not None and cancel_check():
                 raise _JobCancelledError
+            if os.name == "nt" and writing_proc is not None and (writing_job is None or not writing_job.is_open):
+                raise RuntimeError(
+                    "Refusing workspace-write on Windows without an isolated Job Object: "
+                    f"{writing_job_error or 'Codex app-server is not assigned to a Job Object.'}"
+                )
             write_may_be_running = writing_proc is not None
             request_options = {"expected_proc": writing_proc} if sandbox_type == "workspaceWrite" else {}
             turn_res = self._request("turn/start", turn_params, timeout_sec=20.0, **request_options)
@@ -914,10 +967,16 @@ class CodexAppServerClient:
                         raise RuntimeError(f"Codex reported an unknown terminal turn status: {status}")
                     write_may_be_running = False
                     if timeout_error is not None:
+                        if os.name == "nt" and writing_proc is not None:
+                            write_needs_tree_cleanup = True
                         raise timeout_error
                     if status == "interrupted":
+                        if os.name == "nt" and writing_proc is not None:
+                            write_needs_tree_cleanup = True
                         raise _JobCancelledError("Codex turn was interrupted.")
                     if status != "completed":
+                        if os.name == "nt" and writing_proc is not None and cancel_check is not None and cancel_check():
+                            write_needs_tree_cleanup = True
                         err = turn.get("error") or status
                         raise RuntimeError(f"Codex turn did not complete cleanly: {err}")
 
@@ -946,10 +1005,14 @@ class CodexAppServerClient:
                     }
         finally:
             try:
-                if write_may_be_running:
+                if write_may_be_running or write_needs_tree_cleanup:
                     with self._lifecycle_lock:
                         if self._proc is writing_proc:
-                            _LOG.warning("Stopping Codex app-server %s before releasing an unconfirmed write turn.", writing_proc.pid)
+                            _LOG.warning(
+                                "Stopping Codex app-server %s (tree_cleanup=%s) before releasing workspace lock.",
+                                writing_proc.pid,
+                                write_needs_tree_cleanup,
+                            )
                             self._terminate_proc_locked()
             finally:
                 with self._state_lock:
