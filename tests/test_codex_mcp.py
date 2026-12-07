@@ -619,7 +619,7 @@ class TestAppServerClient(unittest.TestCase):
     def test_followup_turn_uses_requested_sandbox_on_shared_thread(self) -> None:
         self.client._threads["shared"] = {"sandbox": "workspaceWrite", "cwd": self.tmp}
 
-        def start_turn(method, params, *, timeout_sec):
+        def start_turn(method, params, *, timeout_sec, expected_proc=False):
             self.assertEqual(method, "turn/start")
             events = self.client._thread_queues["shared"]
             events.put({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "done"}}})
@@ -644,7 +644,7 @@ class TestAppServerClient(unittest.TestCase):
         new_cwd.mkdir()
         self.client._threads["shared"] = {"sandbox": "workspaceWrite", "cwd": self.tmp}
 
-        def start_turn(method, params, *, timeout_sec):
+        def start_turn(method, params, *, timeout_sec, expected_proc=False):
             self.assertEqual(method, "turn/start")
             events = self.client._thread_queues["shared"]
             events.put({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "done"}}})

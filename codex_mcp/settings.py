@@ -8,6 +8,8 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from .file_state import atomic_write_text
+
 
 SETTING_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -112,13 +114,10 @@ class SettingsStore:
                 self._values[key] = vals[key]
 
     def _save_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(
+        atomic_write_text(
+            self.path,
             json.dumps({"version": 1, "values": self._values}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
-        tmp.replace(self.path)
 
     def get_bool(self, key: str, default: bool = False) -> bool:
         with self._lock:

@@ -18,6 +18,7 @@ import uuid
 
 from codex_mcp.__version__ import __version__
 from codex_mcp.agent_tools import build_agent_system_prompt, execute_workspace_tool, get_tool_schemas
+from codex_mcp.file_state import atomic_write_text
 
 
 _PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -283,11 +284,8 @@ class ProviderStore:
         self._providers = loaded
 
     def _save_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
         payload = {"version": 1, "providers": self._providers}
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(self.path)
+        atomic_write_text(self.path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
     @staticmethod
     def _to_public(entry: dict[str, Any]) -> dict[str, Any]:

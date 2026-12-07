@@ -258,6 +258,7 @@ python run_server.py --doctor
 | `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时使用官方 `OPENAI_API_KEY` / `CODEX_API_KEY` 按量计费 |
 | `CODEX_PERSIST_THREADS` | 未开启 | 默认采用 `ephemeral: true` 临时会话避免污染 Codex 客户端历史；设为 `1` 可切回持久化线程 |
 | `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义本机遥测历史文件路径 |
+| `CODEX_MCP_LOCK_DIR` | `~/.gemini/config/locks`（自定义状态文件的锁默认在同目录的 `locks`） | 覆盖跨进程锁目录。协作服务须使用同一个有效锁目录，运行期间保留其中的 `.lock` 文件 |
 | `CODEX_PROVIDERS_FILE` | `~/.gemini/config/codex-mcp-providers.json` | 自定义第三方模型源配置文件路径 |
 | `CODEX_SETTINGS_FILE` | `~/.gemini/config/codex-mcp-settings.json` | 自定义通用功能开关配置文件路径 |
 | `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 全局覆盖默认空闲无响应超时（秒）；Codex 持续输出推理或工具事件时会自动续期，不误杀长思考任务 |
@@ -282,7 +283,11 @@ cd ui && npm install && npm run build
 
 写任务按规范化后的 Git 根目录在当前 MCP 服务进程内串行；其他进程或编辑器的写入仍需自行协调。复用线程时会在 turn/start 中显式应用本次请求的 cwd、sandboxPolicy 和禁止审批策略，防止继承旧线程的权限与目录。
 
-异步任务最多接收 16 个未完成任务，保留最近约 200 条完成记录；状态持久化在遥测目录旁的 `codex-mcp-jobs.json`。服务重启后未完成任务显示 `interrupted`，不自动重试；先检查工作区。取消先进入 `cancelling`，收到中断结果后才显示 `cancelled`；如果任务抢先完成则显示 `completed`。
+每个服务最多接收 16 个未完成任务，共享的 `codex-mcp-jobs.json` 保留最近 200 条终态记录和仍活跃的记录。可从另一个使用同一状态文件的服务查询任务。取消活跃任务需发给启动它的服务。Windows 使用 PID 和进程创建时间识别任务归属。只有确认原进程退出或 PID 已复用，未完成任务才会显示 `interrupted`。旧格式缺少归属信息、查询权限不足或身份无法确认时，记录保持原状态。升级前请先退出仍在使用旧格式写入的 MCP 服务。恢复不会重跑任务，重试前先检查工作区。
+
+`workspace-write` 会锁定实际 Git 工作树。同一工作树的子目录、Windows 大小写变体和目录联接共享写锁。等待写锁的任务可以取消，最长等待取任务超时和 30 分钟中的较小值。对于官方 Codex，取消或超时后会等待该 turn 结束。若无法确认，服务会停止并等待当前 app-server 进程退出，再释放写锁。同一 app-server 上的其他 turn 也可能被中断。宿主若被强制终止，系统会释放它持有的锁。此时请先确认没有仍在运行的写入进程，再向同一工作树提交任务。
+
+遥测追加、读取、裁剪和清空共用一个跨进程锁。超过 2200 条时裁剪到最新 2000 条。实时调用和长轮询序号由各服务独立维护。
 
 遥测默认保存提示词与回答片段、步骤、文件路径。`CODEX_TELEMETRY=0` 禁止写入遥测历史，`CODEX_TELEMETRY_CONTENT=0` 隐藏遥测中的提示词、回答与步骤内容；不会删除既有记录。异步任务记录独立保存任务结果，以上开关不清除它们。
 

@@ -4,13 +4,47 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 import uuid
+
+from .file_state import atomic_write_text, ipc_lock, state_lock_path
+
+
+_LOG = logging.getLogger(__name__)
+
+
+def _finish_jsonl_tail(file: BinaryIO) -> None:
+    """Separate a valid legacy last line or remove an incomplete append after a crash."""
+    end = file.seek(0, os.SEEK_END)
+    if not end:
+        return
+    file.seek(end - 1)
+    if file.read(1) == b"\n":
+        return
+    offset = end
+    while offset:
+        step = min(offset, 8192)
+        offset -= step
+        file.seek(offset)
+        newline = file.read(step).rfind(b"\n")
+        if newline >= 0:
+            offset += newline + 1
+            break
+    file.seek(offset)
+    try:
+        tail = json.loads(file.read())
+    except ValueError:
+        tail = None
+    if isinstance(tail, dict):
+        file.write(b"\n")
+    else:
+        file.truncate(offset)
 
 
 class CancellationToken:
@@ -94,7 +128,7 @@ class TelemetryStore:
         self._cond = threading.Condition(self._lock)
         self._seq = 1
         self._active: dict[str, dict[str, Any]] = {}
-        self._cached_sig: tuple[int, int] | None = None
+        self._cached_sig: tuple[int, int, int] | None = None
         self._cached_records: list[dict[str, Any]] = []
 
     @property
@@ -273,42 +307,40 @@ class TelemetryStore:
         if not self.enabled:
             return
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            if len(lines) > self.TRIM_THRESHOLD:
-                trimmed = lines[-self.MAX_RECORDS :]
-                self.path.write_text("\n".join(trimmed) + "\n", encoding="utf-8")
+            with ipc_lock(state_lock_path("telemetry", self.path)):
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a+b") as file:
+                    _finish_jsonl_tail(file)
+                    file.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+                lines = self.path.read_text(encoding="utf-8", errors="replace").split("\n")[:-1]
+                if len(lines) > self.TRIM_THRESHOLD:
+                    atomic_write_text(self.path, "\n".join(lines[-self.MAX_RECORDS :]) + "\n")
+        except OSError as exc:
+            _LOG.warning("Could not persist or trim telemetry record %s: %s", record["call_id"], exc)
+        finally:
             self._invalidate_cache_locked()
-        except OSError:
-            pass
 
     def _read_records_locked(self) -> list[dict[str, Any]]:
         try:
             info = self.path.stat()
-        except OSError:
+        except FileNotFoundError:
             self._invalidate_cache_locked()
             return []
 
-        sig = (info.st_mtime_ns, info.st_size)
+        sig = (info.st_mtime_ns, info.st_size, info.st_ino)
         if self._cached_sig == sig:
             return list(self._cached_records)
 
         records: list[dict[str, Any]] = []
-        try:
-            for line in self.path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict):
-                        records.append(item)
-                except ValueError:
-                    continue
-        except OSError:
-            return []
+        for line in self.path.read_text(encoding="utf-8", errors="replace").split("\n"):
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    records.append(item)
+            except ValueError:
+                continue
 
         self._cached_sig = sig
         self._cached_records = records
@@ -332,7 +364,8 @@ class TelemetryStore:
                 started = snap.pop("started_mono", now_mono)
                 snap["elapsed_ms"] = max(0, int((now_mono - started) * 1000))
                 active_calls.append(snap)
-            records = self._read_records_locked()
+            with ipc_lock(state_lock_path("telemetry", self.path)):
+                records = self._read_records_locked()
 
         active_calls.sort(key=lambda x: x.get("elapsed_ms", 0), reverse=True)
 
@@ -433,11 +466,13 @@ class TelemetryStore:
 
     def clear(self) -> dict[str, Any]:
         with self._lock:
-            if self.path.is_file():
+            with ipc_lock(state_lock_path("telemetry", self.path)):
                 try:
-                    self.path.write_text("", encoding="utf-8")
-                except OSError:
+                    self.path.stat()
+                except FileNotFoundError:
                     pass
+                else:
+                    atomic_write_text(self.path, "")
             self._invalidate_cache_locked()
             self._bump_locked()
         return {"cleared": True}

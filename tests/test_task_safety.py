@@ -61,10 +61,10 @@ class TaskSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'capacity'):
             self.client.start_task(prompt='test', cwd=self.tmp)
 
-    def test_restart_marks_unfinished_job_interrupted(self):
+    def test_restart_preserves_legacy_unfinished_job_with_unknown_owner(self):
         self.client._jobs_path.write_text(json.dumps([{'job_id': 'j', 'status': 'running', 'model': None, 'reasoning_effort': None, 'sandbox': 'read-only', 'thread_id': None, 'turn_id': None, 'cwd': self.tmp, 'progress_note': '', 'result': None, 'error': None, 'steps': []}]))
         self.client._restore_jobs()
-        self.assertEqual(self.client.task_status('j')['status'], 'interrupted')
+        self.assertEqual(self.client.task_status('j')['status'], 'running')
 
     def test_telemetry_can_disable_content_and_persistence(self):
         with patch.dict(os.environ, {'CODEX_TELEMETRY_CONTENT': '0'}):
